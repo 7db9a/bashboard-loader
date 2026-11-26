@@ -192,8 +192,11 @@ class Channel {
     pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.end("dropped");
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
     dc.onopen = () => this.hello();
-    dc.onclose = () => this.end("dropped");
-    dc.onmessage = e => { this.chain = this.chain.then(() => this.frame(e.data)).catch(() => this.end("bad-frame", true)); };
+    // frames are handled in order, and an ending error queued before the close still counts
+    const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
+    dc.onclose = () => then(() => this.end("dropped"));
+    dc.onmessage = e => then(() => this.frame(e.data));
+    this.later = then;
     await pc.setLocalDescription(await pc.createOffer());
     const id = "o" + ++offerSeq;
     try {
@@ -214,7 +217,7 @@ class Channel {
       this.ice.splice(0).forEach(c => this.pc.addIceCandidate(c).catch(() => {}));
     } else if (m.type === "ice" && m.candidate) {
       if (this.pc.remoteDescription) this.pc.addIceCandidate(m.candidate).catch(() => {}); else this.ice.push(m.candidate);
-    } else if (m.type === "bye") this.end(m.reason === "removed" ? "removed" : "dropped");
+    } else if (m.type === "bye") setTimeout(() => this.later(() => this.end(m.reason === "removed" ? "removed" : "dropped")), 1000); // the owner's own reason may still be on its way
     else if (m.type === "error") this.end(m.code);
   }
   send(f) { if (this.dc && this.dc.readyState === "open") this.dc.send(typeof f === "string" ? f : JSON.stringify(f)); }
@@ -315,6 +318,7 @@ const SAY = {
   "bad-bind": "@'s machine refused this device's signature.", version: "@'s machine speaks another version of the guest channel.",
   "bind-timeout": "The connection to @'s machine was too slow to start. Reconnect.", unavailable: "@'s machine can't read its guest list right now.",
   "bad-frame": "The connection broke down (a message it couldn't read).", internal: "@'s machine had a problem.",
+  shutdown: "@'s machine stopped sharing for now. Reconnect when it's back.",
   dropped: "The connection dropped.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
 };

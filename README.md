@@ -13,7 +13,7 @@ other site. It is small on purpose, so that you can read all of it:
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
 | `loader.js` | Everything the loader does (about 540 lines) |
-| `frame.html` | The frame a board runs in (about 30 lines) |
+| `frame.html` | The frame a board runs in (about 40 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
 | `test/` | A self-test page: the worked example of the protocol, run against `loader.js` |
@@ -69,14 +69,14 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `ce5087f477a48f0ef596e5cbefb04206e099e8490e31e1d1dc37af72c1fa5b57` |
-| `loader.js` | `66f4915d623c299e6eff8e5f0e3f15bc251f3c22e691fc1c1fc4d2f4ca32aab8` |
+| `index.html` | `6ae74a46392cb6b7b280bdd705f7a016092f89c1846f2b54b2f6449a2bd01e63` |
+| `loader.js` | `255ecd1453294ed0097420b3a00994f978d9444ebff989f36affe18f6701fe49` |
 | `loader.css` | `ccbd2f2229059386cba9e7194fb803ac4eecddc2ce37d6ac11fbc8b8e25a6997` |
-| `frame.html` | `a4e5d69b1c20ba52e17b628b6ada6eda91063c408a29b35c079024754316297f` |
+| `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
 | `sw.js` | `2c2a158abdd94fbdaf71dc8f9df1ab3dcb95592ee1ce056cbf62ca3c563d31b8` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
-| `test/index.html` | `a7cd49c1580eafb833e685b3f6775f0179624ea52b855aa7a68acc73f79ef5c3` |
+| `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
 | `test/test.js` | `1c920dff18256dea01e749a918cab45764681ebb2b4deff0852606b08c44305d` |
 <!-- /hashes -->
 
