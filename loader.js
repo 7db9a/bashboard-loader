@@ -246,7 +246,10 @@ class Channel {
       if (!pin || f.key !== pin.key || !await verifyOwner(f.key, f.sig, bindMessage("owner", owner, user, project, this.fps[1], this.fps[0], this.nonce)))
         return this.end("owner-key");
       this.bound = true;
-    } else if (!this.bound) return this.end(f.t === "error" ? f.code : "bad-frame", f.t !== "error");
+    } else if (!this.bound) { // the owner binds before it checks ours: an error before that isn't its word
+      if (f.t !== "error") return this.end("bad-frame", true);
+      return this.end(f.code === "version" ? "version" : "unproven");
+    }
     else if (f.t === "pending" || f.t === "ready") {
       this.state = f.t; clearTimeout(this.timer);
       this.board.update();
@@ -278,7 +281,10 @@ class Channel {
       pieces({ ...q.f, id }, q.body).forEach(p => this.send(p));
     }
   }
-  request(method, path, body) { return this.ask({ t: "req", method, path }, body); }
+  request(method, path, body) { // an error frame answering a request reads as a 502
+    return this.ask({ t: "req", method, path }, body).then(f => f.t === "error"
+      ? { status: 502, type: "application/json", body: JSON.stringify({ error: String(f.code) }) } : f);
+  }
   async addDevice(d) {
     const sig = await sign(device, deviceMessage(this.ownerNonce, session.user, d.alg, d.key, d.label));
     return this.ask({ t: "add-device", alg: d.alg, key: d.key, label: d.label, sig });
@@ -320,6 +326,7 @@ const SAY = {
   "bad-frame": "The connection broke down (a message it couldn't read).", internal: "@'s machine had a problem.",
   shutdown: "@'s machine stopped sharing for now. Reconnect when it's back.",
   dropped: "The connection dropped.",
+  unproven: "The connection ended before @'s machine proved itself. Reconnect; if this keeps happening, someone may be tampering with the connection: tell @.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);

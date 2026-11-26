@@ -43,7 +43,9 @@ On a phone, "Add to home screen" gives the loader an icon of its own.
   lied could hand you a key of its own; comparing the safety code with the owner is what
   catches that. After that, every connection must be signed by the pinned key, and
   anything else is a loud error: "this owner's key changed, or someone tampered with the
-  connection", and the board does not load.
+  connection", and the board does not load. An error that comes before the owner's
+  machine has proved its key is shown as only that ("the connection ended before … proved
+  itself"), never as the owner's word: the owner always proves itself first.
 - **Not the rendezvous** (`dash.bashboard.org`). It introduces you to owners and passes
   on the WebRTC connection set-up, and it sees who shares with whom, project names, when
   you connect and from which IP address. It never sees a board, a note or a chat line, and
@@ -69,15 +71,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `6ae74a46392cb6b7b280bdd705f7a016092f89c1846f2b54b2f6449a2bd01e63` |
-| `loader.js` | `255ecd1453294ed0097420b3a00994f978d9444ebff989f36affe18f6701fe49` |
+| `index.html` | `51285fba72305b28ac61269dcf5ce351f44b5c0b3d4554bee02ad4f8abdba497` |
+| `loader.js` | `e73c3a0d31816e9dab907280e630d6d80fe5dc00cc82b3a28537eeb35ac9260f` |
 | `loader.css` | `ccbd2f2229059386cba9e7194fb803ac4eecddc2ce37d6ac11fbc8b8e25a6997` |
 | `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
 | `sw.js` | `2c2a158abdd94fbdaf71dc8f9df1ab3dcb95592ee1ce056cbf62ca3c563d31b8` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `1c920dff18256dea01e749a918cab45764681ebb2b4deff0852606b08c44305d` |
+| `test/test.js` | `adadc1deb7cd012c5a2c32bd26e0bc4fd05d854647482424d2b8b1f1a84ca8d0` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -227,6 +229,15 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 
 ## Releasing a new version
 
-Change `VERSION` in `loader.js` and `sw.js`, update the SRI hashes in `index.html` and the
-table above, and commit. The owners' machines will report a mismatch until each owner
-accepts the new hashes (the dashboard's `link/loader.json`).
+1. Change `VERSION` in both `loader.js` and `sw.js` (the service worker installs the new
+   files only when `sw.js` changes).
+2. Run `python3 -I tools/hashes.py --pin <the dashboard's checkout>/link/loader.json`
+   (standard library only). It refuses two different versions, writes the SRI hashes into
+   `index.html` and the table above into this file, and writes the dashboard's pin.
+3. Run the self-test and the dashboard's `tests/loader-test.mjs`, then commit here.
+4. On the dashboard side, the changed `link/loader.json` is a commit there, reviewed like
+   any other; each owner's `dashboard-link` takes it on when it restarts (it is rebuilt
+   with the new pin). Until then their boards report a mismatch, which is the point.
+
+`tools/` is served by GitHub Pages too, but nothing in the loader loads it, so it isn't
+pinned.

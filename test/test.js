@@ -24,6 +24,35 @@
     eq("the guest's bind string", gmsg, ["dash-bind-v1", "guest", "david", "alice", "demo", GFP, OFP, ON].join("\n"));
     eq("the guest's signature, byte for byte", await sign({ alg: "ed25519", priv }, gmsg),
       "X1BenD5r+erOioYE0TAZPJln3Tk70l1HNo24rWYXdRCfMgfK8AFO8bDBw6SceEo2sSdS9dMqC3tyYorCDy/JCQ==");
+    // Channel.frame itself, with a stand-in PeerConnection and DataChannel (nothing stored)
+    const sdp = fp => "v=0\r\na=fingerprint:sha-256 " + fp.slice(8).toLowerCase() + "\r\n";
+    const fake = () => {
+      const t = { ended: [], sent: [] };
+      t.ch = new Channel({ owner: "david", project: "demo", update() {}, gone: c => t.ended.push(c) });
+      t.ch.pc = { currentLocalDescription: { sdp: sdp(GFP) }, currentRemoteDescription: { sdp: sdp(OFP) }, close() {} };
+      t.ch.dc = { readyState: "open", send: x => t.sent.push(JSON.parse(x)) };
+      t.ch.nonce = GN;
+      return t;
+    };
+    session = { user: "alice", token: "" }; device = { alg: "ed25519", key: GUEST, priv, label: "Pixel 8" };
+    let t = fake();
+    await t.ch.frame(JSON.stringify({ t: "hello", v: 1, nonce: ON }));
+    eq("the channel: our hello, then our bind", t.sent.map(f => f.t).join(), "hello,bind");
+    eq("…the bind signed as in the worked example", t.sent[1].sig, "X1BenD5r+erOioYE0TAZPJln3Tk70l1HNo24rWYXdRCfMgfK8AFO8bDBw6SceEo2sSdS9dMqC3tyYorCDy/JCQ==");
+    await t.ch.frame(JSON.stringify({ t: "error", code: "removed" }));
+    eq("an error before the owner's bind is verified isn't its word", t.ended.join(), "unproven");
+    t = fake();
+    await t.ch.frame(JSON.stringify({ t: "hello", v: 1, nonce: ON }));
+    await t.ch.frame(JSON.stringify({ t: "error", code: "version" }));
+    eq("…except version", t.ended.join(), "version");
+    t = fake(); t.ch.bound = true; t.ch.state = "ready";
+    const asked = t.ch.request("GET", "/api/p/demo/state");
+    eq("a request goes out with id 1", JSON.stringify(t.sent[0]), JSON.stringify({ t: "req", method: "GET", path: "/api/p/demo/state", id: 1 }));
+    await t.ch.frame(JSON.stringify({ t: "error", id: 1, code: "busy" }));
+    eq("an error answering a request reads as a 502 with its code", JSON.stringify(await asked), JSON.stringify({ status: 502, type: "application/json", body: '{"error":"busy"}' }));
+    await t.ch.frame(JSON.stringify({ t: "error", code: "removed" }));
+    eq("after a verified bind, the owner's error is its word", t.ended.join(), "removed");
+    session = device = null;
     const osig = "dqjtiWlDR1nvy8R9jNHwlyWQ/mfYPt+iKGYD0qaVO8+sUIzDroPkqSbhvcWIaXdZfNmtJPL15NFEd5+ocFUlAQ==";
     const omsg = bindMessage("owner", "david", "alice", "demo", OFP, GFP, GN);
     eq("the owner's signature checks", await verifyOwner(OWNER, osig, omsg), true);
