@@ -1,0 +1,72 @@
+// The worked example of link/PROTOCOL.md, run against loader.js's own functions.
+"use strict";
+(async () => {
+  const results = [], li = (ok, name, got) => {
+    results.push({ ok, name, got });
+    document.getElementById("results").append(h("li", { className: ok ? "" : "error" }, (ok ? "PASS  " : "FAIL  ") + name + (ok ? "" : ": " + got)));
+  };
+  const eq = (name, got, want) => li(got === want, name, JSON.stringify(got) + " (wanted " + JSON.stringify(want) + ")");
+  const OWNER = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=", GUEST = "gTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5Q=";
+  const OFP = "sha-256 " + "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:".repeat(2).slice(0, -1);
+  const GFP = "sha-256 " + "01:23:45:67:89:AB:CD:EF:".repeat(4).slice(0, -1);
+  const ON = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", GN = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+  try {
+    eq("safety code", await safetyCode(OWNER, "ed25519", GUEST), "334662945300");
+    eq("safety code, grouped", group(await safetyCode(OWNER, "ed25519", GUEST), 4), "3346 6294 5300");
+    eq("device id", await deviceId("ed25519", GUEST), "7acbed0853472724");
+    eq("owner key fingerprint", await ownerFingerprint(OWNER), "3475 0f98 bd59 fcfc 946d a45a aabe 933b");
+    // the seed-02 device key, imported for this test only (the loader itself only makes keys)
+    const pkcs8 = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20, ...new Array(32).fill(2)]);
+    const priv = await crypto.subtle.importKey("pkcs8", pkcs8, KEYGEN.ed25519, true, ["sign"]);
+    const jwk = await crypto.subtle.exportKey("jwk", priv);
+    eq("the seed-02 key's public key", btoa(atob(jwk.x.replace(/-/g, "+").replace(/_/g, "/"))), GUEST);
+    const gmsg = bindMessage("guest", "david", "alice", "demo", GFP, OFP, ON);
+    eq("the guest's bind string", gmsg, ["dash-bind-v1", "guest", "david", "alice", "demo", GFP, OFP, ON].join("\n"));
+    eq("the guest's signature, byte for byte", await sign({ alg: "ed25519", priv }, gmsg),
+      "X1BenD5r+erOioYE0TAZPJln3Tk70l1HNo24rWYXdRCfMgfK8AFO8bDBw6SceEo2sSdS9dMqC3tyYorCDy/JCQ==");
+    const osig = "dqjtiWlDR1nvy8R9jNHwlyWQ/mfYPt+iKGYD0qaVO8+sUIzDroPkqSbhvcWIaXdZfNmtJPL15NFEd5+ocFUlAQ==";
+    const omsg = bindMessage("owner", "david", "alice", "demo", OFP, GFP, GN);
+    eq("the owner's signature checks", await verifyOwner(OWNER, osig, omsg), true);
+    eq("…not over another project", await verifyOwner(OWNER, osig, bindMessage("owner", "david", "alice", "demo2", OFP, GFP, GN)), false);
+    eq("…not with the fingerprints swapped", await verifyOwner(OWNER, osig, bindMessage("owner", "david", "alice", "demo", GFP, OFP, GN)), false);
+    eq("…not by another key", await verifyOwner(GUEST, osig, omsg), false);
+    eq("…not as unpadded base64", await verifyOwner(OWNER, osig.replace(/=+$/, ""), omsg), false);
+    eq("the dash-device-v1 string", deviceMessage(ON, "alice", "ed25519", GUEST, "iPad"),
+      `dash-device-v1\n${ON}\nalice\ned25519\n${GUEST}\niPad`);
+    eq("base64: URL-safe refused", (() => { try { unb64("-_-_"); return "taken"; } catch { return "refused"; } })(), "refused");
+    eq("base64: a second spelling refused", (() => { try { unb64("AB=="); return "taken"; } catch { return "refused"; } })(), "refused");
+    eq("an SDP fingerprint, read and uppercased", sdpFingerprint("v=0\r\na=fingerprint:SHA-256 " + GFP.slice(8).toLowerCase() + "\r\n"), GFP);
+    eq("an SDP with only sha-1: none", sdpFingerprint("a=fingerprint:sha-1 AB:CD\r\n"), null);
+    // pieces: every frame within 16384 bytes once encoded, cut between characters, joined back whole
+    const body = "é\"\\\x01😀".repeat(5000) + "end";
+    const fr = pieces({ t: "req", id: 3, method: "POST", path: "/api/p/demo/chat" }, body).map(s => JSON.parse(s));
+    const sizes = pieces({ t: "req", id: 3, method: "POST", path: "/api/p/demo/chat" }, body).map(s => enc.encode(s).length);
+    eq("pieces: all within 16384 bytes", sizes.every(n => n <= 16384) && sizes.length >= 5 && sizes[0] > 16300, true);
+    eq("pieces: joined back whole", fr.map(f => f.body).join(""), body);
+    eq("pieces: more on all but the last, cont after the first", fr.map(f => (f.t === "req" ? "r" : "c") + (f.more ? "+" : "")).join("").replace(/c\+/g, "c+"),
+      "r+" + "c+".repeat(fr.length - 2) + "c");
+    eq("pieces: no piece ends inside a character", fr.every(f => f.body.isWellFormed()), true);
+    eq("a small request: one frame", pieces({ t: "req", id: 1, method: "GET", path: "/" }).length, 1);
+    const ok = [["GET", "/"], ["GET", "/index.html"], ["GET", "/p/demo"], ["GET", "/api/projects"], ["GET", "/api/p/demo/state"], ["GET", "/api/p/demo/chat/_project"],
+      ["POST", "/api/p/demo/notes"], ["POST", "/api/p/demo/notes/abc"], ["POST", "/api/p/demo/chat"], ["DELETE", "/api/p/demo/notes/abc"]];
+    const no = [["GET", "/api/p/other/state"], ["POST", "/api/p/demo/kickoff"], ["GET", "/api/p/demo/guests"], ["DELETE", "/api/p/demo/chat/x"], ["GET", "/api/p/demo/state?x"],
+      ["GET", "/api/p/demo/../other/state"], ["GET", "//api/projects"], ["GET", "/api/p/demo/chat/a%2f"], ["PUT", "/api/p/demo/notes"], ["GET", "/api/p/demo/chat/" + "x".repeat(65)]];
+    eq("paths allowed for demo", ok.every(([m, p]) => allowed("demo", m, p)), true);
+    eq("paths refused", no.filter(([m, p]) => allowed("demo", m, p)).map(x => x.join(" ")).join(", "), "");
+    const code = await addCode("ed25519", GUEST, "Alice's iPad");
+    eq("an add-device code reads back", JSON.stringify(await parseAddCode("  " + code + "\n")), JSON.stringify({ alg: "ed25519", key: GUEST, label: "Alice's iPad" }));
+    eq("…a typo in the label fails", await parseAddCode(code.replace("iPad", "iPod")), null);
+    eq("…a typo in the key fails", await parseAddCode(code.replace("gTl3", "gTl4")), null);
+    eq("labels: 40 characters fit, 41 don't, no control characters", [validLabel("x".repeat(40)), validLabel("x".repeat(41)), validLabel("a\nb"), validLabel("")].join(), "true,false,false,false");
+    // P-256, the fallback: a signature for the Go side (link/proto) to verify
+    const p = await crypto.subtle.generateKey(KEYGEN.p256, false, ["sign", "verify"]);
+    const pkey = b64(new Uint8Array(await crypto.subtle.exportKey("raw", p.publicKey)));
+    const pmsg = bindMessage("guest", "david", "alice", "demo", GFP, OFP, ON), psig = await sign({ alg: "p256", priv: p.privateKey }, pmsg);
+    eq("P-256: a 65-byte key and a 64-byte signature", [unb64(pkey).length, unb64(psig).length].join(), "65,64");
+    window.P256 = { key: pkey, sig: psig, msg: pmsg };
+    document.getElementById("p256").value = JSON.stringify(window.P256);
+  } catch (e) { li(false, "the test itself", String(e && e.stack || e)); }
+  const bad = results.filter(r => !r.ok).length;
+  document.getElementById("summary").textContent = bad ? `${bad} of ${results.length} failed` : `all ${results.length} passed`;
+  window.RESULTS = results;
+})();

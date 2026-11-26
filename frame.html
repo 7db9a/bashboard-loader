@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Board</title>
+</head><body><script>
+// The frame an owner's board runs in. The loader opens it sandboxed (allow-scripts only), so
+// it has an opaque origin and this file's policy, not the loader's: inline script and style
+// may run, but it can reach nothing on the network. It asks its parent for the page once,
+// keeps the MessagePort it gets in this closure, gives the page window.DASH_LOADER, and
+// writes the page into itself. README.md, "The board's frame", says why it is built so.
+(() => {
+  if (parent === self) return;
+  let port = null, next = 0;
+  const waiting = new Map();
+  addEventListener("message", e => {
+    const d = e.data;
+    if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
+    port = e.ports[0];
+    port.onmessage = m => {
+      const r = m.data, w = r && waiting.get(r.id);
+      if (!w) return;
+      waiting.delete(r.id);
+      if (r.t === "res") w.ok({ status: r.status, type: r.type, body: r.body });
+      else w.no(new Error("gone: " + r.code));
+    };
+    window.DASH_LOADER = Object.freeze({
+      v: 1, owner: d.owner, project: d.project, user: d.user,
+      request: (method, path, body) => new Promise((ok, no) => {
+        const id = ++next;
+        waiting.set(id, { ok, no });
+        port.postMessage({ v: 1, t: "req", id, method, path, body });
+      }),
+    });
+    document.open(); document.write(d.html); document.close();
+  });
+  parent.postMessage({ t: "boot" }, "*");
+})();
+</script></body></html>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src 'self'; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#24584a">
+<title>Bashboard loader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="loader.css" integrity="sha256-zL0vIikFk4bLqecZT7gDrE7s3cLON9asEfvIuOJaaZc=">
+</head><body>
+<header><b>Bashboard</b> <span id="who"></span> <button id="signout" hidden>Sign out</button></header>
+<main id="app">
+  <p id="note" hidden></p>
+  <section id="account" hidden>
+    <h1>Sign in to see the boards you're invited to</h1>
+    <form id="signin">
+      <label>Username <input id="user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+      <p><button class="primary" value="login">Sign in</button> <button value="signup">Make an account</button></p>
+      <p id="signin-error" class="error" role="alert"></p>
+    </form>
+    <p class="hint">A new account needs a username (3 to 32 of a–z, 0–9, _ and -) and a password of at least 10 characters. Give the username to whoever wants to share a board with you.</p>
+  </section>
+  <section id="home" hidden>
+    <h2>Invites</h2>
+    <ul id="invites"></ul>
+    <nav id="tabs"></nav>
+    <div id="boards"></div>
+    <details id="device-panel"><summary>This device</summary>
+      <p>Device <span id="device-id" class="mono"></span>. Its key never leaves this browser.</p>
+      <label>Name it <input id="label" maxlength="40"></label> <span id="label-error" class="error"></span>
+      <h3>Is this a new device?</h3>
+      <p>If an owner's machine already knows another of your devices, it won't take this one until that device vouches for it. Copy this code to that device, under This device → Add a device:</p>
+      <p><textarea id="my-code" readonly rows="3"></textarea> <button id="copy">Copy</button></p>
+      <h3>Add a device</h3>
+      <p>Paste the code your new device shows. It is added over an open board's connection.</p>
+      <p><textarea id="add-code" rows="3" spellcheck="false"></textarea> <button id="add">Add a device</button></p>
+      <p id="add-result" role="status"></p>
+    </details>
+    <details id="about"><summary>About</summary>
+      <p>Bashboard loader <span id="version"></span>. Compare these SHA-256 hashes, computed from the files this browser is running, with the ones published in the loader's README.</p>
+      <table id="hashes"></table>
+      <h3>Owners this device pinned</h3>
+      <ul id="owners"></ul>
+      <p class="hint">An owner's key is pinned the first time you connect to them, and checked on every connection after. Forget it only when the owner tells you, in person or by phone, that they set up their machine again: the next connection then pins the new key, and you compare the code again.</p>
+    </details>
+  </section>
+</main>
+<script src="loader.js" integrity="sha256-ZvSRXWI8KZ5u/45fDj8VvCUfPCLmkfwcH8TS9Moyqrg="></script>
+</body></html>

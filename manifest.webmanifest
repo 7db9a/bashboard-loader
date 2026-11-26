@@ -1,0 +1,13 @@
+{
+  "name": "Bashboard loader",
+  "short_name": "Bashboard",
+  "description": "Open the boards people share with you.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f3ee",
+  "theme_color": "#24584a",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
