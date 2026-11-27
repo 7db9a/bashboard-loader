@@ -6,27 +6,72 @@ a 12-digit safety code with the owner, and then use that owner's board. The boar
 from the owner's own machine over an encrypted WebRTC connection; this page checks that
 the machine answering is the one you pinned, and runs the board in a sandboxed frame.
 
-Version 1.0.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 1.1.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
-| `loader.js` | Everything the loader does (about 540 lines) |
+| `loader.js` | Everything the loader does (about 750 lines) |
 | `frame.html` | The frame a board runs in (about 40 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
 | `test/` | A self-test page: the worked example of the protocol, run against `loader.js` |
 
+## What you see
+
+Signed out, just the sign-in. Signed in, the page has the dashboard's shape and look (its
+colours and type, day and night): a pane on the left, and the open board filling the rest.
+On a laptop the pane is a rail beside the board, folded to its ☰ or open as this browser
+left it; on a phone it is a drawer over the board, opened from the ☰ in the slim bar at the
+top and closed by ✕, a tap on the strip of board beside it, Esc, back or a swipe to the left.
+The pane holds, in order:
+
+- **Your boards**: every board you are a guest of, across owners and projects, and the ones
+  open now; the one you are looking at is marked, and each says in a word how it stands
+  (open, connecting, waiting, compare the code, not connected). A click opens one. Under the
+  open one, **Close** (ends its connection) and **Leave** (asks the rendezvous to drop you
+  from it). **Invites** waiting for you sit below, with **Accept** and **Decline**.
+- **This device**: its id, its name, the add-device codes ("Adding a device"), and whether
+  this browser has promised to keep the page's storage.
+- **About**: the version, the file hashes this browser runs, the owners this device pinned.
+- Who is signed in, and **Sign out**.
+
 ## How a guest starts
 
 1. Open https://loader.bashboard.org and make an account: a username and a password.
 2. Tell the owner your username. They invite you to a board from their machine.
-3. The invite shows up here. Tap **Accept**.
+3. The invite shows up under **Your boards**. Tap **Accept**.
 4. The loader shows a 12-digit code; the owner sees one on their machine. Compare them
    in person or by phone (not by a message, which the rendezvous could carry), and tap
    **Codes match** if they are the same. The owner confirms on their side.
 5. The board opens. Next time, it opens straight away.
+
+If a browser says it may not keep this page's storage (a private window, or one that clears
+it), the loader says so at sign-in and under This device: a device key, a vouch or a code
+match done there could be lost when the page closes. The loader asks the browser to keep it
+(`navigator.storage.persist()`) when you sign in.
+
+## Connections
+
+- **One at a time.** Boards set up their connections one after another (reopening the
+  saved boards after a reload, or several reconnecting at once): an owner's machine takes
+  four calls per guest, and a burst would fill them. A refusal backs the line off (2 s,
+  doubling, up to a minute) and the board tries again, up to six times, saying so in one
+  quiet line ("waiting for the owner's machine to free a slot"); then the plain error and
+  **Reconnect**.
+- **A board that drops reconnects by itself**, in its place: the frame stays, one quiet
+  line says why and that it is reconnecting, and the board carries on over the new
+  connection. Also when the page comes back from the background or the network comes
+  back. Never after the alarm (a changed key), removal, Close or Sign out.
+- **The signaling line** (the WebSocket to the rendezvous) can drop and come back without
+  touching an open board: a small "reconnecting…" shows in the pane until it is back, and
+  invites sent meanwhile show then. Only the connection's own end (its channel closing,
+  or the WebRTC connection failing) ends a board.
+- **What failed, in plain words**: the rendezvous refusing (named with its code, for
+  example `owner-offline` or `not-allowed`), no answer from the owner's machine, no route to
+  it (neither a direct path nor the relay, TURN, got through), the secure handshake
+  failing, or a connection that was up and dropped.
 
 On a phone, "Add to home screen" gives the loader an icon of its own.
 
@@ -71,15 +116,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `51285fba72305b28ac61269dcf5ce351f44b5c0b3d4554bee02ad4f8abdba497` |
-| `loader.js` | `e73c3a0d31816e9dab907280e630d6d80fe5dc00cc82b3a28537eeb35ac9260f` |
-| `loader.css` | `ccbd2f2229059386cba9e7194fb803ac4eecddc2ce37d6ac11fbc8b8e25a6997` |
+| `index.html` | `474cc65675f24cb045842004f108ab90484c0c47be65812b9ee09584135fb0d4` |
+| `loader.js` | `9946a34ec85dfa1778d7db7c399a823f876ea0e5a3a263e91513fbf574f166f8` |
+| `loader.css` | `9d7082826bce1fb1a79a4fedc026409c4e64daef16d2cd0fec15b73b198cc227` |
 | `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
-| `sw.js` | `2c2a158abdd94fbdaf71dc8f9df1ab3dcb95592ee1ce056cbf62ca3c563d31b8` |
+| `sw.js` | `6e2512b692318ec1b767164d7b2e58dd8c5a6de23500941be4a94312f195fbcd` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `adadc1deb7cd012c5a2c32bd26e0bc4fd05d854647482424d2b8b1f1a84ca8d0` |
+| `test/test.js` | `88cf88eca7cf8df8718e6ed2f75d41f63812a71feda1eb9929ea4270cdd3ad80` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -173,7 +218,7 @@ the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
 ## Adding a device
 
 Once an owner's machine knows one of your devices, it won't trust a new one on first use;
-one of yours vouches for it. On the **new** device, open **This device** and copy its
+one of yours vouches for it. On the **new** device, open **This device** in the pane and copy its
 add-device code. On a device the owner already knows, with a board open, paste it under
 **Add a device**; the loader shows the new device's id (check that the new device shows
 the same), and sends the vouching message over that board's connection. Then tap

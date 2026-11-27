@@ -2,7 +2,7 @@
 // connects to an owner's machine over WebRTC, checks that machine's pinned key, and runs
 // the owner's board in a sandboxed frame. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -139,7 +139,7 @@ async function certificate() { // a stable DTLS certificate, renewed before it r
 const pinKey = owner => session.user + " " + owner;
 
 // ---------------------------------------------------------------- the rendezvous
-class Failure extends Error { constructor(code) { super(code); this.code = code; } }
+class Failure extends Error { constructor(code, rv) { super(code); this.code = code; this.rv = rv; } } // rv: the rendezvous' refusal
 async function rv(method, path, body) {
   const headers = { "Content-Type": "application/json" };
   if (session) headers.Authorization = "Bearer " + session.token;
@@ -148,29 +148,41 @@ async function rv(method, path, body) {
   catch { throw new Failure("network"); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && j.error === "unauthorized" && session) signedOut();
-  if (!r.ok) throw new Failure(j.error || "http-" + r.status);
+  if (!r.ok) throw new Failure(j.error || "http-" + r.status, true);
   return j;
 }
 
 let ws = null, wsReady = null, wsWait = 1000, offerSeq = 0;
-const calls = new Map(), offers = new Map();
+const calls = new Map(), offers = new Map(), late = new Set();
 function signal() { // the one signaling socket, signed in as a guest
   wsReady ||= new Promise((ok, no) => {
     const s = ws = new WebSocket(DASH.replace(/^http/, "ws") + "/v1/ws");
+    let full = false;
     s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 1, token: session.token, as: "guest" }));
     s.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === "ready") { wsWait = 1000; ok(s); }
+      if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); } // invites sent while the line was down show now
       else if (m.type === "invite" || m.type === "routing-removed") showInvites();
       else if (m.type === "offer-sent" && offers.has(m.id)) offers.get(m.id).ok(m.call);
-      else if (m.type === "error" && offers.has(m.id)) offers.get(m.id).no(new Failure(m.code));
+      else if (m.type === "offer-sent" && late.delete(m.id)) s.send(JSON.stringify({ type: "bye", call: m.call, reason: "hangup" })); // given up on: end it
+      else if (m.type === "error" && offers.has(m.id)) offers.get(m.id).no(new Failure(m.code, true));
+      else if (m.type === "error" && m.code === "too-many-sockets") full = true;
       else if (calls.has(m.call)) calls.get(m.call).signaled(m);
     };
     s.onclose = e => {
-      if (ws === s) ws = wsReady = null;
+      if (ws !== s) return no(new Failure("network"));
+      ws = wsReady = null;
       no(new Failure("network"));
       if ([4001, 4003].includes(e.code)) return signedOut();
-      if (session) setTimeout(() => session && !wsReady && signal().catch(() => {}), wsWait = Math.min(wsWait * 2, 60000));
+      if (!session) return;
+      // The rendezvous forgot this socket's calls. A board whose channel is open keeps it; one
+      // still setting up ends and waits its turn again; nothing else on screen changes.
+      lineUp(false);
+      for (const o of offers.values()) o.no(new Failure("signaling"));
+      for (const ch of [...calls.values()]) ch.lineDropped();
+      wsWait = Math.min(wsWait * 2, 60000);
+      if (full) wsWait = Math.max(wsWait, 30000); // a ninth socket for this account: back off
+      setTimeout(() => session && !wsReady && signal().catch(() => {}), wsWait);
     };
   });
   return wsReady;
@@ -179,8 +191,16 @@ const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
 const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added"]);
+// How far set-up got says what failed when the connection ends without a word: the offer
+// never reached the owner (the signaling line went), no answer, no route (ICE, TURN), the
+// handshake (DTLS, hello and bind), or a connection that was up and dropped.
+const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
+const ENDS = new Set(["removed", "hangup", "too-many-calls"]); // bye reasons that end an open channel too
 class Channel {
-  constructor(board) { Object.assign(this, { board, next: 1, wait: new Map(), queue: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve() }); }
+  constructor(board) {
+    Object.assign(this, { board, next: 1, wait: new Map(), queue: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous" });
+    this.settled = new Promise(ok => this.settle = ok); // set-up is over: the owner answered (pending, ready), or the channel ended
+  }
   async open() {
     const { owner, project } = this.board;
     const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v1/turn", { owner, project }), certificate()]);
@@ -189,36 +209,49 @@ class Channel {
     const dc = this.dc = pc.createDataChannel("dash-v1");
     this.nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
     pc.onicecandidate = e => this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
-    pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.end("dropped");
+    pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
+    pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.lost();
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
-    dc.onopen = () => this.hello();
+    dc.onopen = () => { this.dcOpen = true; this.hello(); };
     // frames are handled in order, and an ending error queued before the close still counts
     const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
-    dc.onclose = () => then(() => this.end("dropped"));
+    dc.onclose = () => then(() => this.lost());
     dc.onmessage = e => then(() => this.frame(e.data));
     this.later = then;
     await pc.setLocalDescription(await pc.createOffer());
+    if (this.over) return;
+    if (s.readyState !== 1) throw new Failure("signaling"); // the line went while this set up
     const id = "o" + ++offerSeq;
     try {
       this.call = await new Promise((ok, no) => {
-        offers.set(id, { ok, no }); setTimeout(() => no(new Failure("network")), 15000);
+        offers.set(id, { ok, no }); setTimeout(() => { if (offers.has(id)) { late.add(id); no(new Failure("signaling")); } }, 15000);
         s.send(JSON.stringify({ type: "offer", id, owner, project, sdp: pc.localDescription.toJSON() }));
       });
     } finally { offers.delete(id); }
-    if (this.over) return sendSignal({ type: "bye", call: this.call });
+    if (this.over) return sendSignal({ type: "bye", call: this.call, reason: "hangup" });
     calls.set(this.call, this);
+    this.phase = "answer";
     this.early.splice(0).forEach(m => this.sig(m));
-    this.timer = setTimeout(() => this.state || this.end("dropped"), 45000);
+    this.timer = setTimeout(() => this.state || this.lost(), 45000);
   }
-  sig(m) { if (this.call) sendSignal({ ...m, call: this.call }); else this.early.push(m); }
+  sig(m) { if (this.call) this.forgot || sendSignal({ ...m, call: this.call }); else this.early.push(m); }
+  lost() { this.end(LOST[this.phase]); }
+  forget() { calls.delete(this.call); this.forgot = true; } // the rendezvous no longer knows the call
+  lineDropped() { this.forget(); if (!this.dcOpen) this.end("signaling"); }
   async signaled(m) {
     if (m.type === "answer" && !this.pc.remoteDescription) {
-      await this.pc.setRemoteDescription(m.sdp).catch(() => this.end("dropped"));
+      this.phase = "route";
+      await this.pc.setRemoteDescription(m.sdp).catch(() => this.end("handshake"));
       this.ice.splice(0).forEach(c => this.pc.addIceCandidate(c).catch(() => {}));
     } else if (m.type === "ice" && m.candidate) {
       if (this.pc.remoteDescription) this.pc.addIceCandidate(m.candidate).catch(() => {}); else this.ice.push(m.candidate);
-    } else if (m.type === "bye") setTimeout(() => this.later(() => this.end(m.reason === "removed" ? "removed" : "dropped")), 1000); // the owner's own reason may still be on its way
-    else if (m.type === "error") this.end(m.code);
+    } else if (m.type === "bye") {
+      this.forget();
+      if (this.dcOpen && !ENDS.has(m.reason)) return; // peer-gone, expired: the rendezvous' bookkeeping, not the channel's end
+      const code = ["removed", "too-many-calls"].includes(m.reason) ? m.reason : this.dcOpen ? "dropped"
+        : m.reason === "peer-gone" ? "owner-gone" : m.reason === "hangup" ? "owner-refused" : LOST[this.phase];
+      setTimeout(() => this.later(() => this.end(code)), 1000); // the owner's own reason may still be on its way
+    } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
   }
   send(f) { if (this.dc && this.dc.readyState === "open") this.dc.send(typeof f === "string" ? f : JSON.stringify(f)); }
   hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 1, nonce: this.nonce }); } }
@@ -251,7 +284,7 @@ class Channel {
       return this.end(f.code === "version" ? "version" : "unproven");
     }
     else if (f.t === "pending" || f.t === "ready") {
-      this.state = f.t; clearTimeout(this.timer);
+      this.state = f.t; this.phase = "up"; clearTimeout(this.timer); this.settle();
       this.board.update();
       this.pump();
     } else if (f.t === "error" && f.id === undefined) this.end(f.code);
@@ -289,14 +322,15 @@ class Channel {
     const sig = await sign(device, deviceMessage(this.ownerNonce, session.user, d.alg, d.key, d.label));
     return this.ask({ t: "add-device", alg: d.alg, key: d.key, label: d.label, sig });
   }
-  end(code, tell) {
+  end(code, tell, rv) {
     if (this.over) return;
-    this.over = true; clearTimeout(this.timer);
+    this.over = true; this.code = code; clearTimeout(this.timer);
     if (tell) this.send({ t: "error", code, message: "" });
-    if (this.call) { calls.delete(this.call); sendSignal({ type: "bye", call: this.call }); }
+    if (this.call && !this.forgot) { calls.delete(this.call); sendSignal({ type: "bye", call: this.call, reason: "hangup" }); }
     setTimeout(() => this.pc && this.pc.close(), tell ? 300 : 0);
     [...this.wait.values(), ...this.queue].forEach(q => q.no(new Failure(code)));
-    this.board.gone(code);
+    this.settle();
+    this.board.gone(code, rv);
   }
 }
 
@@ -315,7 +349,7 @@ const SAY = {
   full: "The rendezvous takes no new accounts right now.", unauthorized: "You were signed out. Sign in again.",
   store: "The rendezvous had a problem. Try again later.", "bad-origin": "The rendezvous doesn't take requests from this page.",
   "owner-offline": "@'s machine is offline. Try again when it's on.", "not-allowed": "You're not (or no longer) invited to this board.",
-  "not-found": "That invite is gone.", "no-owner-key": "@ hasn't set up guest sharing yet.", "too-many-calls": "Too many connections at once. Close a board and try again.",
+  "not-found": "That invite is gone.", "no-owner-key": "@ hasn't set up guest sharing yet.", "too-many-calls": "Too many connections to @'s machine at once.",
   removed: "@ removed you from this board.", "device-removed": "@ removed this device.",
   "pending-timeout": "@ didn't confirm the code within 10 minutes. Reconnect to see the same code again.",
   "unknown-device": "@'s machine doesn't know this browser yet. Add it from one of your devices it knows: under This device, copy its add-device code there.",
@@ -325,39 +359,90 @@ const SAY = {
   "bind-timeout": "The connection to @'s machine was too slow to start. Reconnect.", unavailable: "@'s machine can't read its guest list right now.",
   "bad-frame": "The connection broke down (a message it couldn't read).", internal: "@'s machine had a problem.",
   shutdown: "@'s machine stopped sharing for now. Reconnect when it's back.",
-  dropped: "The connection dropped.",
+  dropped: "The connection to @'s machine dropped.",
+  signaling: "The line to the rendezvous dropped while connecting to @'s machine.",
+  "no-answer": "@'s machine didn't answer: it may be asleep, or offline without the rendezvous knowing yet.",
+  "no-route": "No route to @'s machine: neither a direct path nor the relay (TURN) got through. The network here, or @'s, may block it.",
+  handshake: "The secure handshake with @'s machine failed. Reconnect; if it keeps failing, tell @.",
+  "owner-gone": "@'s machine went offline while connecting.",
+  "owner-refused": "@'s machine turned the connection down: it may have too many open, or no longer share this board with you.",
+  "too-many-sockets": "This account has too many loaders open. Close one, then Reconnect.",
   unproven: "The connection ended before @'s machine proved itself. Reconnect; if this keeps happening, someone may be tampering with the connection: tell @.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
-let current = null;
+let current = null, invites = [];
+
+// ---------------------------------------------------------------- one board sets up at a time
+// Several boards setting up at once fill the owner's call limit (four per guest), so they take
+// turns: one connection in set-up at a time. A board whose connection was refused, or ended by
+// itself, goes back in line; each such end backs the line off (2 s, doubling up to a minute),
+// up to TRIES times in a row, then waits for Reconnect. A success lets the next start at once.
+// Never again on its own after anything final: the alarm, removed, a closed board, sign-out.
+const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
+  "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store"]);
+const TRIES = 6;
+class Queue { // of boards: b.attempt() resolves with the code its set-up ended on, or null
+  constructor(base = 2000) { Object.assign(this, { base, list: [], busy: null, wait: 0, timer: null }); }
+  has(b) { return this.busy === b || this.list.includes(b); }
+  drop(b) { this.list = this.list.filter(x => x !== b); }
+  clear() { this.list = []; clearTimeout(this.timer); this.timer = null; }
+  add(b, first) { // first: the guest asked for it, so no waiting out the backoff
+    if (this.busy === b) return;
+    this.drop(b);
+    if (first) { this.list.unshift(b); clearTimeout(this.timer); this.timer = null; } else this.list.push(b);
+    this.pump();
+  }
+  async pump() {
+    if (this.busy || this.timer || !this.list.length) return;
+    const b = this.busy = this.list.shift();
+    const code = await b.attempt().catch(e => e.code || "network");
+    this.busy = null;
+    let pause = 0;
+    if (!code) this.wait = b.tries = 0;
+    else if (AGAIN.has(code) && !b.closed) {
+      pause = this.wait = Math.min(Math.max(this.wait * 2, this.base), 30 * this.base);
+      if ((b.tries = (b.tries || 0) + 1) < TRIES) { this.list.push(b); b.retrying(pause); } else b.stuck();
+    }
+    this.timer = setTimeout(() => { this.timer = null; this.pump(); }, pause);
+  }
+}
+const queue = new Queue();
 
 class Board {
   constructor(owner, project) {
     Object.assign(this, { owner, project, key: owner + "/" + project });
     this.status = h("p", { className: "status" });
     this.box = h("div", { className: "codebox" });
-    this.el = h("section", { className: "board" }, this.status, this.box);
-    this.tab = h("button", { className: "tab", onclick: () => show(this) }, `${owner} / ${project}`,
-      h("span", { className: "x", title: "Close", onclick: e => { e.stopPropagation(); this.close(); } }, "×"));
-    $("#tabs").append(this.tab); $("#boards").append(this.el);
-    boards.set(this.key, this); saveOpen(); show(this);
+    this.el = h("section", { className: "board", hidden: true }, this.status, this.box);
+    $("#boards").append(this.el);
+    boards.set(this.key, this); saveOpen();
   }
-  async connect() {
-    this.frameDrop(); this.box.replaceChildren(); this.el.classList.remove("alarm");
-    this.status.textContent = `Connecting to ${this.owner}'s machine…`;
+  reconnect(first) { // into the line; the guest's own click goes first and starts counting again
+    if (first) this.tries = 0;
+    if (!this.html && !queue.has(this)) { this.box.replaceChildren(); this.status.textContent = `Waiting to connect to ${this.owner}'s machine…`; }
+    queue.add(this, first); renderBoards();
+  }
+  async attempt() { // one connection set-up, the queue's turn
+    if (this.closed) return null;
+    if (!this.html) { this.box.replaceChildren(); this.el.classList.remove("alarm"); this.status.textContent = `Connecting to ${this.owner}'s machine…`; }
+    renderBoards();
     this.pin = await dbGet("pins", pinKey(this.owner));
     if (!this.pin) {
-      try { await pinOwner(this.owner, (await rv("GET", `/v1/owners/${this.owner}/key`)).owner_key); } catch (e) { return this.gone(e.code); }
+      try { await pinOwner(this.owner, (await rv("GET", `/v1/owners/${this.owner}/key`)).owner_key); } catch (e) { this.gone(e.code, e.rv); return e.code; }
       this.pin = await dbGet("pins", pinKey(this.owner));
     }
-    this.ch = new Channel(this);
-    this.ch.open().catch(e => this.ch.end(e.code || "network"));
+    const ch = this.ch = new Channel(this);
+    ch.open().catch(e => ch.end(e.code || "network", false, e.rv));
+    await ch.settled;
+    return ch.over ? ch.code : null;
   }
   async update() { // pending or ready: the code until the guest has tapped, then the board
     const ch = this.ch;
+    renderBoards();
     if (ch.state === "ready" && this.pin.matched) return this.load();
+    this.frameDrop(); this.html = null;
     this.status.textContent = ch.state === "pending" && this.pin.matched ? `Waiting for ${this.owner} to confirm the code on their machine.` : "";
     if (this.pin.matched) return;
     const code = await safetyCode(this.pin.key, device.alg, device.key), fp = await ownerFingerprint(this.pin.key);
@@ -374,12 +459,12 @@ class Board {
     this.box.replaceChildren(); this.update();
   }
   async load() {
-    if (this.html) return;
+    if (this.html) { this.status.textContent = ""; return renderBoards(); } // reconnected: the frame kept its place
     this.status.textContent = "Loading the board…";
     const r = await this.ch.request("GET", "/").catch(() => null);
     if (!r) return;
     if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return this.ch.end("internal");
-    this.html = r.body; this.status.textContent = ""; this.frame();
+    this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
   }
   frame() { // the owner's page: an opaque origin with its own policy (frame.html), talking only through its port
     this.frameDrop();
@@ -399,46 +484,87 @@ class Board {
     this.port.onmessage = m => this.fromPage(m.data);
     e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: session.user, html: this.html }, "*", [mc.port2]);
   }
-  fromPage(d) {
-    const port = this.port;
+  fromPage(d) { // over whichever channel is up now: a reconnected board keeps its frame and port
+    const port = this.port, ch = this.ch;
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
     if (!allowed(this.project, d.method, d.path) || (d.body !== undefined && typeof d.body !== "string"))
       return reply({ status: 403, type: "application/json", body: '{"error":"not-allowed"}' });
-    this.ch.request(d.method, d.path, d.body).then(reply, e => port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
+    if (!ch || ch.over || ch.state !== "ready") return port.postMessage({ v: 1, t: "gone", id: d.id, code: (ch && ch.code) || "reconnecting" });
+    ch.request(d.method, d.path, d.body).then(reply, e => port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
-  gone(code) {
-    this.frameDrop(); this.html = null; this.boots = 0;
-    if (this.closed) return;
+  gone(code, rv) { // the channel ended: quietly back in line if it may, else said in plain words
+    this.boots = 0; this.code = code; this.rv = rv && code !== "network";
+    if (this.closed) return this.frameDrop();
+    const again = AGAIN.has(code);
+    if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`; // one quiet line over the board
+    else if (!again || queue.busy !== this) this.say(); // a set-up that may go again: the line says what next
+    if (again && !queue.has(this)) queue.add(this); // a channel that ended by itself; one in set-up is the line's to retry
+    renderBoards();
+  }
+  retrying(ms) { // a quiet line while the line tries again; the plain error, with Reconnect, once it gives up
+    const s = Math.round(ms / 1000), full = ["too-many-calls", "owner-refused"].includes(this.code); // its calls from before still count, about 30 s
+    if (!this.html) { this.frameDrop(); this.box.replaceChildren(); this.el.classList.remove("alarm"); }
+    this.status.textContent = full ? `Waiting for ${this.owner}'s machine to free a slot… (trying again in ${s} s)` : `${say(this.code, this.owner)} Trying again in ${s} s.`;
+    renderBoards();
+  }
+  stuck() { this.say(); renderBoards(); }
+  say() {
+    const code = this.code, alarm = code === "owner-key";
+    this.frameDrop(); this.html = null;
     this.status.textContent = "";
-    const alarm = code === "owner-key";
     this.el.classList.toggle("alarm", alarm);
     this.box.replaceChildren(h("p", { className: alarm ? "loud" : "error" }, say(code, this.owner)),
+      this.rv ? h("p", { className: "hint" }, "The rendezvous refused the connection: ", h("code", {}, code), ".") : null,
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
-      h("button", { onclick: () => this.connect() }, "Reconnect"));
+      h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
     if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => this.box.querySelector("#pinned-fp").textContent = f); ownerFingerprint(this.seen).then(f => this.box.querySelector("#seen-fp").textContent = f).catch(() => {}); }
   }
   close() {
-    this.closed = true;
+    this.closed = true; queue.drop(this);
     if (this.ch) this.ch.end("closed");
-    this.el.remove(); this.tab.remove(); boards.delete(this.key); saveOpen();
-    if (current === this) show([...boards.values()][0] || null);
+    this.frameDrop(); this.el.remove(); boards.delete(this.key); saveOpen();
+    if (current === this) show([...boards.values()][0] || null); else renderBoards();
+  }
+  get word() { // its state, in a word, for the list
+    const ch = this.ch, up = ch && !ch.over;
+    if (this.html) return up && ch.state === "ready" ? ["on", "open"] : ["", "reconnecting"];
+    if (up) return ch.state ? ["you", this.pin && this.pin.matched ? "waiting on " + this.owner : "compare the code"] : ["", "connecting"];
+    if (queue.has(this)) return ["", "waiting"];
+    return this.code ? ["bad", this.code === "owner-key" ? "stop" : "not connected"] : ["", ""];
   }
 }
 function show(b) {
   current = b;
-  for (const x of boards.values()) { x.el.hidden = x !== b; x.tab.classList.toggle("on", x === b); }
+  for (const x of boards.values()) x.el.hidden = x !== b;
+  $("#title").textContent = b ? `${b.project} · ${b.owner}` : "Bashboard";
+  $("#empty").hidden = !!b || !session;
+  renderBoards();
 }
-function openBoard(owner, project) {
-  const b = boards.get(owner + "/" + project);
-  if (!b) return new Board(owner, project).connect();
-  show(b);
-  if (!b.ch || b.ch.over) b.connect();
+function openBoard(owner, project, look = true) {
+  const b = boards.get(owner + "/" + project) || new Board(owner, project);
+  if (look) show(b);
+  if (!b.ch || b.ch.over) b.reconnect(look);
+  return b;
 }
 const saveOpen = () => session && dbPut("kv", "open:" + session.user, [...boards.values()].map(b => [b.owner, b.project]));
 addEventListener("message", e => { // only a board's own frame can boot, and only by its first message
   for (const b of boards.values()) if (b.iframe && e.source === b.iframe.contentWindow && e.data && e.data.t === "boot") return b.booted(e);
 });
+// Back from the background (a phone suspends the page), or online again: a channel that died
+// meanwhile reconnects, through the line like every other.
+function checkBoards() {
+  if (!session) return;
+  if (!wsReady) signal().catch(() => {});
+  for (const b of boards.values()) {
+    const ch = b.ch;
+    if (ch && !ch.over && ch.pc && (["failed", "closed"].includes(ch.pc.connectionState) || (ch.dcOpen && ch.dc.readyState !== "open"))) ch.lost();
+    else if ((!ch || ch.over) && AGAIN.has(b.code) && !queue.has(b)) b.reconnect();
+  }
+}
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && checkBoards());
+addEventListener("pageshow", e => e.persisted && checkBoards());
+addEventListener("online", checkBoards);
 
 async function pinOwner(owner, key) { // the first key we hear for an owner is pinned; a different one never replaces it
   const old = await dbGet("pins", pinKey(owner));
@@ -446,24 +572,76 @@ async function pinOwner(owner, key) { // the first key we hear for an owner is p
   if (old.key !== key) note(`The rendezvous handed out a different key for ${owner} than the one this device pinned. The pinned key stays; if ${owner} really changed it, see About.`, true);
 }
 function note(text, loud) { $("#note").textContent = text; $("#note").className = loud ? "loud" : "error"; $("#note").hidden = !text; }
+const lineUp = up => document.querySelectorAll(".line").forEach(e => e.hidden = up);
 
-async function showInvites() {
+// ---------------------------------------------------------------- your boards and invites (the pane)
+let invSeq = 0;
+async function showInvites() { // the newest answer wins: a push and a reconnect may ask at once
+  const n = ++invSeq;
   let j; try { j = await rv("GET", "/v1/invites"); } catch (e) { return note(say(e.code)); }
+  if (n !== invSeq || !session) return;
+  invites = j.received; renderBoards();
+}
+function renderBoards() { // every board you're a guest of, the open ones, then the invites waiting
+  if (!session) return;
   const act = (label, f, primary) => h("button", { className: primary ? "primary" : "", onclick: () => f().catch(e => note(say(e.code, ""))) }, label);
-  $("#invites").replaceChildren(...(j.received.length ? j.received.map(i => h("li", {},
-    h("span", {}, h("b", {}, i.owner), i.state === "pending" ? " invites you to " : " shares ", h("b", {}, i.project)),
-    i.state === "pending"
-      ? act("Accept", async () => { const r = await rv("POST", "/v1/invites/accept", { owner: i.owner, project: i.project }); await pinOwner(i.owner, r.owner_key); showInvites(); openBoard(i.owner, i.project); }, true)
-      : act("Open", async () => openBoard(i.owner, i.project), true),
-    act(i.state === "pending" ? "Decline" : "Leave", async () => {
-      await rv("POST", "/v1/invites/remove", { owner: i.owner, project: i.project, guest: session.user });
-      boards.get(i.owner + "/" + i.project)?.close(); showInvites();
-    }))) : [h("li", { className: "hint" }, "No invites yet. An owner invites you by your username: ", h("b", {}, session.user), ".")]));
+  const rows = new Map();
+  for (const i of invites) if (i.state !== "pending") rows.set(i.owner + "/" + i.project, i);
+  for (const b of boards.values()) if (!rows.has(b.key)) rows.set(b.key, { owner: b.owner, project: b.project, local: true });
+  const pend = invites.filter(i => i.state === "pending");
+  $("#blist").replaceChildren(...[...rows.values()].map(i => {
+    const b = boards.get(i.owner + "/" + i.project), cur = !!b && b === current, [cls, word] = b ? b.word : ["", ""];
+    return h("li", { className: cur ? "current" : "" },
+      h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: () => { openBoard(i.owner, i.project); if (isPhone()) closePane(); } },
+        h("span", { className: "bname" }, i.project), h("span", { className: "bowner" }, i.owner), word ? h("span", { className: "chip " + cls }, word) : null),
+      cur ? h("div", { className: "bacts" }, h("button", { onclick: () => b.close() }, "Close"),
+        i.local ? null : act("Leave", async () => {
+          if (!confirm(`Leave ${i.owner}'s board ${i.project}? ${i.owner} would have to invite you again.`)) return;
+          await rv("POST", "/v1/invites/remove", { owner: i.owner, project: i.project, guest: session.user });
+          b.close(); showInvites();
+        })) : null);
+  }), ...(rows.size || pend.length ? [] : [h("li", { className: "hint" }, "No boards yet. An owner invites you by your username: ", h("b", {}, session.user), ".")]));
+  $("#invites-h").hidden = !pend.length;
+  $("#invites").replaceChildren(...pend.map(i => h("li", {},
+    h("span", {}, h("b", {}, i.owner), " invites you to ", h("b", {}, i.project)),
+    h("div", { className: "bacts" },
+      act("Accept", async () => { const r = await rv("POST", "/v1/invites/accept", { owner: i.owner, project: i.project }); await pinOwner(i.owner, r.owner_key); showInvites(); openBoard(i.owner, i.project); if (isPhone()) closePane(); }, true),
+      act("Decline", async () => { await rv("POST", "/v1/invites/remove", { owner: i.owner, project: i.project, guest: session.user }); boards.get(i.owner + "/" + i.project)?.close(); showInvites(); })))));
+}
+
+// ---------------------------------------------------------------- the pane: a rail on a laptop, a drawer on a phone
+// Like the dashboard's own: on a laptop a rail beside the board, folded to its ☰ or open as
+// this browser left it; on a phone a drawer over the board, closed by ✕, a tap on the strip of
+// board beside it, Esc, back or a swipe to the left.
+const root = document.documentElement, PHONE = matchMedia("(max-width: 799px)");
+const isPhone = () => PHONE.matches;
+const paneOpen = () => isPhone() ? root.classList.contains("drawer") : !root.classList.contains("fold");
+function setPane(open) {
+  if (isPhone()) {
+    root.classList.toggle("drawer", open);
+    if (open && !(history.state && history.state.pane)) history.pushState({ pane: true }, ""); // back closes it
+  } else { root.classList.toggle("fold", !open); try { localStorage.setItem("loader-pane", open ? "1" : "0"); } catch {} }
+  paneShown();
+}
+function closePane() {
+  if (!paneOpen()) return;
+  if (isPhone() && history.state && history.state.pane) history.back(); else setPane(false);
+}
+function paneShown() {
+  const open = paneOpen();
+  $("#pane").inert = isPhone() && !open;
+  $("#shade").hidden = !(isPhone() && open);
+  for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(open);
 }
 
 // ---------------------------------------------------------------- account, device, about
+async function storageKept(ask) { // whether this browser promised to keep this page's storage; asked for at sign-in
+  try { return (ask && await navigator.storage.persist()) || await navigator.storage.persisted(); } catch { return false; }
+}
+const FORGETS = "This browser may forget this device when the page closes (a private window, or storage it clears): a vouch or a code match done here could be lost.";
 async function signIn(how) {
   const user = $("#user").value.trim().toLowerCase(), password = $("#password").value;
+  storageKept(true); // while the click still counts as the guest's
   try {
     const r = await rv("POST", how === "signup" ? "/v1/signup" : "/v1/login", { username: user, password });
     session = { user: r.username, token: r.token };
@@ -478,21 +656,28 @@ async function signOut() {
 }
 function signedOut() {
   if (!session) return;
-  for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.el.remove(); b.tab.remove(); }
-  boards.clear(); session = null; device = null;
+  queue.clear();
+  for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
+  boards.clear(); session = null; device = null; invites = []; current = null;
   if (ws) ws.close();
   dbDel("kv", "session");
-  $("#home").hidden = $("#signout").hidden = true; $("#account").hidden = false; $("#who").textContent = "";
+  root.classList.remove("in", "drawer"); paneShown(); lineUp(true);
+  $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").textContent = "Bashboard";
+  keptHint();
 }
+async function keptHint() { const k = await storageKept(); $("#keep-in").hidden = k; $("#keep").textContent = k ? "This browser has promised to keep this page's storage." : FORGETS; }
 async function home() {
-  $("#account").hidden = true; $("#home").hidden = $("#signout").hidden = false; $("#who").textContent = session.user; note("");
+  root.classList.add("in"); paneShown();
+  $("#account").hidden = true; $("#who").textContent = session.user; note("");
   await loadDevice(session.user);
   $("#device-id").textContent = device.id;
   $("#label").value = device.label;
   $("#my-code").value = await addCode(device.alg, device.key, device.label);
+  keptHint();
   signal().catch(() => {});
   showInvites();
-  for (const [o, p] of (await dbGet("kv", "open:" + session.user)) || []) openBoard(o, p);
+  for (const [o, p] of (await dbGet("kv", "open:" + session.user)) || []) openBoard(o, p, false); // one at a time, in the line
+  show(current || [...boards.values()][0] || null);
 }
 async function saveLabel() {
   const v = $("#label").value.trim();
@@ -539,11 +724,31 @@ async function start() {
   $("#version").textContent = VERSION;
   $("#signin").onsubmit = e => { e.preventDefault(); signIn(e.submitter && e.submitter.value); };
   $("#signout").onclick = signOut;
+  try { if (localStorage.getItem("loader-pane") === "0") root.classList.add("fold"); } catch {}
+  $("#menu").onclick = () => setPane(!paneOpen());
+  $("#fold").onclick = () => setPane(!paneOpen());
+  const toggler = () => isPhone() ? $("#menu") : $("#fold");
+  $("#paneClose").onclick = () => { closePane(); toggler().focus(); };
+  $("#shade").onclick = closePane;
+  $("#empty button").onclick = () => setPane(true);
+  PHONE.onchange = () => { root.classList.remove("drawer"); if (history.state && history.state.pane) history.replaceState(null, ""); paneShown(); };
+  addEventListener("popstate", () => isPhone() && root.classList.contains("drawer") && !(history.state && history.state.pane) && setPane(false));
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && paneOpen() && (isPhone() || $("#pane").contains(document.activeElement))) { e.preventDefault(); closePane(); toggler().focus(); }
+  });
+  let sw = null; // a swipe to the left closes the drawer
+  $("#pane").addEventListener("touchstart", e => { sw = isPhone() && e.touches.length === 1 && !e.target.closest("input, textarea") ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
+  $("#pane").addEventListener("touchmove", e => {
+    if (!sw) return;
+    const dx = e.touches[0].clientX - sw[0], dy = e.touches[0].clientY - sw[1];
+    if (dx < -60 && Math.abs(dx) > 2 * Math.abs(dy)) { sw = null; closePane(); }
+  }, { passive: true });
+  paneShown();
   $("#label").onchange = saveLabel;
   $("#copy").onclick = () => navigator.clipboard.writeText($("#my-code").value).then(() => $("#copy").textContent = "Copied", () => $("#my-code").select());
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
   try { session = await dbGet("kv", "session"); } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
-  if (session) home(); else $("#account").hidden = false;
+  if (session) home(); else { $("#account").hidden = false; keptHint(); }
 }
 if (document.getElementById("app")) start();

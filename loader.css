@@ -1,27 +1,95 @@
-:root { color-scheme: light dark; --bg: #f5f3ee; --fg: #1d2421; --muted: #5b6661; --line: #d6d2c8; --accent: #24584a; --card: #fff; --bad: #a3261d; --badbg: #fde8e5; }
-@media (prefers-color-scheme: dark) { :root { --bg: #141917; --fg: #e6ebe8; --muted: #9aa7a1; --line: #2f3833; --accent: #7fc1aa; --card: #1c2320; --bad: #ff8a7f; --badbg: #3a1714; } }
+/* The dashboard's look (its colours and type, day and night), and its left pane: a rail beside
+   the board on a laptop, a drawer over it on a phone. The board fills the rest. */
+:root { color-scheme: light dark; --bg: #f6f5f2; --panel: #fff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e2e0da;
+  --accent: #2f6fde; --accent-ink: #fff; --you: #d9480f; --on: #2e9d5b; --bad: #b5473a; --badbg: #fbe9e6;
+  --pane-w: 280px; --bar-h: 44px; }
+@media (prefers-color-scheme: dark) { :root { --bg: #161615; --panel: #201f1d; --ink: #ecebe7; --muted: #9b9a95; --line: #34332f;
+  --accent: #5b8ff0; --bad: #ff8a7f; --badbg: #3a1714; } }
 * { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 system-ui, sans-serif; }
-header { display: flex; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-header #who { color: var(--muted); margin-left: auto; }
-main { padding: 0 16px 32px; max-width: 1400px; margin: 0 auto; }
-h1 { font-size: 1.3rem; } h2 { font-size: 1.1rem; margin: 20px 0 8px; } h3 { font-size: 1rem; margin: 16px 0 6px; }
-label { display: block; margin: 10px 0; } label input { display: block; margin-top: 4px; } input, textarea { font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); width: min(100%, 420px); }
-textarea { width: min(100%, 640px); font-family: ui-monospace, monospace; font-size: 13px; }
-button { font: inherit; padding: 8px 14px; min-height: 40px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); cursor: pointer; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+[hidden] { display: none !important; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 14px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 14px 0 6px; }
+button { font: inherit; padding: 4px 10px; min-height: 32px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 button:disabled { opacity: .5; cursor: default; }
-ul { list-style: none; padding: 0; } li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); } li > span:first-child { flex: 1 1 200px; }
+label { display: block; margin: 10px 0; }
+input, textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--ink); width: 100%; }
+label input { display: block; margin-top: 4px; }
+textarea { display: block; margin-bottom: 6px; font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; resize: vertical; }
+ul { list-style: none; margin: 0; padding: 0; }
+code, .mono, .fp { font-family: ui-monospace, "SF Mono", Menlo, monospace; } .fp { overflow-wrap: anywhere; }
 .hint, .status { color: var(--muted); } .error { color: var(--bad); }
 .loud { color: var(--bad); background: var(--badbg); border: 2px solid var(--bad); border-radius: 8px; padding: 12px; font-weight: 600; }
-.mono, .fp { font-family: ui-monospace, monospace; } .fp { word-break: break-word; }
-.code { font: 600 2rem/1.2 ui-monospace, monospace; letter-spacing: .05em; margin: 8px 0; }
-.codebox:not(:empty) { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+
+/* signed out: just the sign-in */
+html:not(.in) #bar, html:not(.in) #pane, html:not(.in) #shade { display: none; }
+#account { max-width: 420px; margin: 8vh auto 24px; padding: 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+
+/* the pane */
+#pane { position: fixed; left: 0; top: 0; bottom: 0; width: var(--pane-w); z-index: 52; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--panel); border-right: 1px solid var(--line); }
+.phead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; min-height: var(--bar-h); padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.phead b, #bar b { flex: 1; font-size: 15px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#menu, #fold { font-size: 17px; line-height: 1; padding: 5px 9px; }
+#paneClose { border: 0; background: transparent; color: var(--muted); }
+.line { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.line::before { content: "● "; color: var(--you); }
+.panel { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.panel p { margin: 6px 0; } .panel label { margin: 6px 0; }
+summary { cursor: pointer; font-weight: 600; min-height: 24px; }
+details[open] summary { margin-bottom: 6px; }
+#blist li, #invites li { padding: 2px 0; }
+.brow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px; width: 100%; min-height: 36px; padding: 4px 8px; border: 0; background: transparent; text-align: left; }
+.brow:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+li.current .brow { background: color-mix(in srgb, var(--accent) 16%, transparent); font-weight: 600; }
+.bname { grid-column: 1; overflow-wrap: anywhere; }
+.bowner { grid-column: 1; color: var(--muted); font-size: 12.5px; font-weight: 400; overflow-wrap: anywhere; }
+.brow .chip { grid-column: 2; grid-row: 1 / span 2; }
+.chip { font-size: 11.5px; font-weight: 600; border-radius: 9px; padding: 0 7px; color: #fff; background: var(--muted); white-space: nowrap; }
+.chip.on { background: var(--on); } .chip.you { background: var(--you); } .chip.bad { background: var(--bad); }
+.bacts { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 8px 6px; }
+#invites li { padding: 4px 8px; } #invites .bacts { padding: 4px 0 2px; }
+#blist li.hint { padding: 4px 8px; }
+#you { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; } #you b { flex: 1; }
+#hashes { border-collapse: collapse; font-size: 11.5px; width: 100%; } #hashes tr, #hashes td { display: block; } #hashes td.mono { color: var(--muted); overflow-wrap: anywhere; margin-bottom: 4px; }
+#owners li { padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.forget { display: flex; gap: 6px; margin-top: 4px; }
+/* folded on a laptop: just the ☰ */
+@media (min-width: 800px) {
+  html.fold #pane { width: 56px; overflow: hidden; }
+  html.fold #pane > :not(.phead), html.fold .phead > :not(#fold) { display: none; }
+}
+
+/* the board: the rest of the screen */
+html.in body { padding-left: var(--pane-w); } html.in.fold body { padding-left: 56px; }
+#bar { display: none; }
+#note:not([hidden]) { margin: 12px 16px; }
+.board > .status { margin: 0; }
+.board > .status:not(:empty) { height: 30px; padding: 6px 16px; font-size: 12.5px; line-height: 18px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.codebox:not(:empty), #empty { max-width: 640px; margin: 24px auto; padding: 16px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
 .board.alarm .codebox { border-color: var(--bad); }
-#tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 8px; }
-.tab { display: inline-flex; gap: 10px; align-items: center; } .tab.on { border-color: var(--accent); box-shadow: inset 0 -3px 0 var(--accent); } .tab .x { color: var(--muted); padding: 0 4px; }
-.board iframe { display: block; width: 100%; height: calc(100dvh - 120px); min-height: 480px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
-details { margin: 20px 0; border-top: 1px solid var(--line); padding-top: 8px; } summary { cursor: pointer; font-weight: 600; min-height: 32px; }
-table { border-collapse: collapse; font-size: 13px; } td { padding: 2px 12px 2px 0; vertical-align: top; } td.mono { word-break: break-all; }
-.forget { display: flex; gap: 8px; flex-basis: 100%; } .forget input { width: 220px; }
-#note:not([hidden]) { margin: 12px 0; }
+.code { font: 600 2rem/1.2 ui-monospace, monospace; letter-spacing: .05em; margin: 8px 0; }
+.board iframe { display: block; width: 100%; height: 100dvh; border: 0; background: var(--bg); }
+.board > .status:not(:empty) ~ iframe { height: calc(100dvh - 30px); }
+html:not(.fold) #empty button { display: none; }
+
+/* a phone: a slim bar with ☰; the pane is a drawer over the board, a strip of board left to tap it closed */
+@media (max-width: 799px) {
+  html.in body, html.in.fold body { padding-left: 0; padding-top: var(--bar-h); }
+  #bar { display: flex; align-items: center; gap: 8px; position: fixed; top: 0; left: 0; right: 0; z-index: 50; height: var(--bar-h);
+    padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  #pane, html.fold #pane { width: calc(100vw - 56px); z-index: 70; overflow-y: auto; transform: translateX(-100%); visibility: hidden;
+    transition: transform .18s ease, visibility 0s linear .18s; box-shadow: 0 6px 24px rgba(0,0,0,.25); padding-bottom: env(safe-area-inset-bottom); }
+  html.drawer #pane { transform: none; visibility: visible; transition: transform .18s ease; }
+  #fold { display: none; } .phead .line { display: none; }
+  #shade { position: fixed; inset: 0 0 0 calc(100vw - 56px); z-index: 69; background: rgba(0,0,0,.35); }
+  .brow { min-height: 44px; font-size: 15px; } button { min-height: 40px; }
+  input, textarea { font-size: 16px; }
+  html:not(.fold) #empty button { display: inline-block; }
+  .board iframe { height: calc(100dvh - var(--bar-h)); }
+  .board > .status:not(:empty) ~ iframe { height: calc(100dvh - var(--bar-h) - 30px); }
+  .codebox:not(:empty), #empty { margin: 12px; }
+}
+@media (min-width: 800px) { #paneClose { display: none; } }
+@media (prefers-reduced-motion: reduce) { #pane { transition: none !important; } }

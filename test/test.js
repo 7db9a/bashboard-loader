@@ -52,6 +52,36 @@
     eq("an error answering a request reads as a 502 with its code", JSON.stringify(await asked), JSON.stringify({ status: 502, type: "application/json", body: '{"error":"busy"}' }));
     await t.ch.frame(JSON.stringify({ t: "error", code: "removed" }));
     eq("after a verified bind, the owner's error is its word", t.ended.join(), "removed");
+    // a connection that ends without a word: what failed, by how far set-up got
+    const lost = phase => { const t = fake(); t.ch.phase = phase; t.ch.lost(); return t.ended.join(); };
+    eq("ended without a word: the line, no answer, no route, the handshake, a drop", ["rendezvous", "answer", "route", "handshake", "up"].map(lost).join(),
+      "signaling,no-answer,no-route,handshake,dropped");
+    // the rendezvous' bye: only a real end ends an open channel; any bye ends one in set-up
+    const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+    const bye = async (reason, open) => {
+      const t = fake(); Object.assign(t.ch, { later: f => f(), call: "c1", dcOpen: open, phase: open ? "up" : "answer" });
+      t.ch.signaled({ type: "bye", call: "c1", reason }); await sleep(1100); return t.ended.join() || "open";
+    };
+    eq("a bye on an open channel: peer-gone, expired and unknown leave it; hangup, removed, too-many-calls end it",
+      (await Promise.all(["peer-gone", "expired", "what", "hangup", "removed", "too-many-calls"].map(r => bye(r, true)))).join(), "open,open,open,dropped,removed,too-many-calls");
+    eq("a bye during set-up ends it, said by its reason", (await Promise.all(["peer-gone", "hangup", "removed", "too-many-calls", "expired"].map(r => bye(r, false)))).join(),
+      "owner-gone,owner-refused,removed,too-many-calls,no-answer");
+    const drop = open => { const t = fake(); t.ch.dcOpen = open; t.ch.call = "c2"; t.ch.lineDropped(); return t.ended.join() || "open"; };
+    eq("the signaling line drops: an open channel stays, one in set-up ends", [drop(true), drop(false)].join(), "open,signaling");
+    // the line of boards: one in set-up at a time, a refusal backs off and tries again, a final end doesn't
+    const q = new Queue(10), log = [];
+    let inSetup = 0, most = 0;
+    const fb = (name, codes) => ({ name, codes, retrying() {}, stuck() { log.push(name + " stuck"); },
+      attempt() { most = Math.max(most, ++inSetup); return sleep(5).then(() => { inSetup--; const c = this.codes.shift() || null; log.push(name + ":" + (c || "ok")); return c; }); } });
+    const idle = async () => { for (let i = 0; i < 300 && (q.busy || q.list.length || q.timer); i++) await sleep(10); };
+    for (const x of [fb("a", ["too-many-calls"]), fb("b", []), fb("c", ["owner-key"])]) q.add(x);
+    await idle();
+    eq("the line: one set-up at a time, a refused board goes again after the others", [most, log.join()].join(" "), "1 a:too-many-calls,b:ok,c:owner-key,a:ok");
+    log.length = 0; const t0 = Date.now();
+    q.add(fb("d", Array(9).fill("dropped")));
+    await idle();
+    eq("…backing off, six tries, then it waits for Reconnect", log.join(), Array(6).fill("d:dropped").join() + ",d stuck");
+    eq("…the waits doubling (10 + 20 + 40 + 80 + 160 ms at least)", Date.now() - t0 >= 310, true);
     session = device = null;
     const osig = "dqjtiWlDR1nvy8R9jNHwlyWQ/mfYPt+iKGYD0qaVO8+sUIzDroPkqSbhvcWIaXdZfNmtJPL15NFEd5+ocFUlAQ==";
     const omsg = bindMessage("owner", "david", "alice", "demo", OFP, GFP, GN);
