@@ -24,6 +24,7 @@
     eq("the guest's bind string", gmsg, ["dash-bind-v1", "guest", "david", "alice", "demo", GFP, OFP, ON].join("\n"));
     eq("the guest's signature, byte for byte", await sign({ alg: "ed25519", priv }, gmsg),
       "X1BenD5r+erOioYE0TAZPJln3Tk70l1HNo24rWYXdRCfMgfK8AFO8bDBw6SceEo2sSdS9dMqC3tyYorCDy/JCQ==");
+    const sleep = ms => new Promise(ok => setTimeout(ok, ms));
     // Channel.frame itself, with a stand-in PeerConnection and DataChannel (nothing stored)
     const sdp = fp => "v=0\r\na=fingerprint:sha-256 " + fp.slice(8).toLowerCase() + "\r\n";
     const fake = () => {
@@ -57,7 +58,6 @@
     eq("ended without a word: the line, no answer, no route, the handshake, a drop", ["rendezvous", "answer", "route", "handshake", "up"].map(lost).join(),
       "signaling,no-answer,no-route,handshake,dropped");
     // the rendezvous' bye: only a real end ends an open channel; any bye ends one in set-up
-    const sleep = ms => new Promise(ok => setTimeout(ok, ms));
     const bye = async (reason, open) => {
       const t = fake(); Object.assign(t.ch, { later: f => f(), call: "c1", dcOpen: open, phase: open ? "up" : "answer" });
       t.ch.signaled({ type: "bye", call: "c1", reason }); await sleep(1100); return t.ended.join() || "open";
@@ -68,6 +68,21 @@
       "owner-gone,owner-refused,removed,too-many-calls,no-answer");
     const drop = open => { const t = fake(); t.ch.dcOpen = open; t.ch.call = "c2"; t.ch.lineDropped(); return t.ended.join() || "open"; };
     eq("the signaling line drops: an open channel stays, one in set-up ends", [drop(true), drop(false)].join(), "open,signaling");
+    // a request on a channel already over is refused at once, never left waiting
+    t = fake(); t.ch.state = "ready"; t.ch.end("dropped");
+    eq("a request on an ended channel: refused at once, with its code", await Promise.race([t.ch.request("GET", "/").then(() => "answered", e => e.code), sleep(100).then(() => "still waiting")]), "dropped");
+    // the board's first page: a failure ends the channel with a code, so the board says it (with Reconnect)
+    const first = async answer => {
+      const t = fake(); Object.assign(t.ch, { bound: true, state: "ready", ownerNonce: ON });
+      const b = Object.assign(t.ch.board, { ch: t.ch, html: null, status: {} });
+      const done = Board.prototype.load.call(b, 100);
+      if (answer) await t.ch.frame(JSON.stringify(answer));
+      await done; return [t.sent.map(f => f.t + " " + f.path).join(), t.ended.join()].join(" | ");
+    };
+    eq("the first page never comes: the channel ends after the wait, no-page", await first(), "req / | no-page");
+    eq("…said in plain words, and not tried again by itself (Reconnect)", [say("no-page", "david"), AGAIN.has("no-page")].join(),
+      "david's machine didn't send the board within 30 seconds. Reconnect; if it keeps happening, tell david.,false");
+    eq("the first page refused (an error frame): internal", await first({ t: "error", id: 1, code: "busy" }), "req / | internal");
     // the line of boards: one in set-up at a time, a refusal backs off and tries again, a final end doesn't
     const q = new Queue(10), log = [];
     let inSetup = 0, most = 0;

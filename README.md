@@ -6,13 +6,13 @@ a 12-digit safety code with the owner, and then use that owner's board. The boar
 from the owner's own machine over an encrypted WebRTC connection; this page checks that
 the machine answering is the one you pinned, and runs the board in a sandboxed frame.
 
-Version 1.1.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 1.1.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
-| `loader.js` | Everything the loader does (about 750 lines) |
+| `loader.js` | Everything the loader does (about 770 lines) |
 | `frame.html` | The frame a board runs in (about 40 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
@@ -71,7 +71,9 @@ add-device code: a code match or a vouch done there could be lost with the devic
 - **What failed, in plain words**: the rendezvous refusing (named with its code, for
   example `owner-offline` or `not-allowed`), no answer from the owner's machine, no route to
   it (neither a direct path nor the relay, TURN, got through), the secure handshake
-  failing, or a connection that was up and dropped.
+  failing, or a connection that was up and dropped. A board whose connection is up but
+  whose page doesn't come (refused, or not within 30 s) says so too, with **Reconnect**:
+  never a blank board, never "Loading the board…" for ever.
 
 On a phone, "Add to home screen" gives the loader an icon of its own.
 
@@ -116,15 +118,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `9e036eeae85e463d5193916b281f11de121815bc332051f96c9c77430b98fc54` |
-| `loader.js` | `56a8f43d89b390075ffd14735b39299cf47fb394cc31417830f0d2a024991fca` |
+| `index.html` | `f5c7c96a4aa0dedf3a9867d5afffee0fbf6a732f4381f6e2bec52318ada36d67` |
+| `loader.js` | `6c77de05cfcd911167d3e0b93841d29e7e3ae30c20bd0c44fb5d9178fcff8d96` |
 | `loader.css` | `9d7082826bce1fb1a79a4fedc026409c4e64daef16d2cd0fec15b73b198cc227` |
 | `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
-| `sw.js` | `6e2512b692318ec1b767164d7b2e58dd8c5a6de23500941be4a94312f195fbcd` |
+| `sw.js` | `a5ab8992b4fd9e2f2c3bb9835378a673c5c32fb4854a8df1b84cf9dc4bfeba56` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `88cf88eca7cf8df8718e6ed2f75d41f63812a71feda1eb9929ea4270cdd3ad80` |
+| `test/test.js` | `0915dcb84c69e996ecea67a32c7f313f0abca3ab3f308793fc8b2e40b30d7e0d` |
 <!-- /hashes -->
 
 ## The board's frame

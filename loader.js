@@ -2,7 +2,7 @@
 // connects to an owner's machine over WebRTC, checks that machine's pinned key, and runs
 // the owner's board in a sandboxed frame. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -314,7 +314,10 @@ class Channel {
     if (!q) return this.end("bad-frame", true);
     this.wait.delete(id); q.ok(f); this.pump();
   }
-  ask(f, body) { return new Promise((ok, no) => { this.queue.push({ f, body, ok, no }); this.pump(); }); }
+  ask(f, body) { // on a channel already over, refused at once: nothing would ever answer it
+    if (this.over) return Promise.reject(new Failure(this.code));
+    return new Promise((ok, no) => { this.queue.push({ f, body, ok, no }); this.pump(); });
+  }
   pump() { // at most IN_FLIGHT requests out at once; the rest wait here
     while (this.state && !this.over && this.wait.size < IN_FLIGHT && this.queue.length) {
       const q = this.queue.shift(), id = this.next++;
@@ -368,6 +371,7 @@ const SAY = {
   "bad-frame": "The connection broke down (a message it couldn't read).", internal: "@'s machine had a problem.",
   shutdown: "@'s machine stopped sharing for now. Reconnect when it's back.",
   dropped: "The connection to @'s machine dropped.",
+  "no-page": "@'s machine didn't send the board within 30 seconds. Reconnect; if it keeps happening, tell @.",
   signaling: "The line to the rendezvous dropped while connecting to @'s machine.",
   "no-answer": "@'s machine didn't answer: it may be asleep, or offline without the rendezvous knowing yet.",
   "no-route": "No route to @'s machine: neither a direct path nor the relay (TURN) got through. The network here, or @'s, may block it.",
@@ -467,12 +471,18 @@ class Board {
     this.pin.matched = true; await dbPut("pins", pinKey(this.owner), this.pin);
     this.box.replaceChildren(); this.update();
   }
-  async load() {
+  // The board's page, once per channel. 30 s: the page is about 170 KB, which a slow phone on a
+  // bad link (or the relay) still sends in well under that; past it, something is wrong, not slow.
+  async load(wait = 30000) {
     if (this.html) { this.status.textContent = ""; return renderBoards(); } // reconnected: the frame kept its place
     this.status.textContent = "Loading the board…";
-    const r = await this.ch.request("GET", "/").catch(() => null);
-    if (!r) return;
-    if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return this.ch.end("internal");
+    const ch = this.ch;
+    let timer;
+    const late = new Promise((_, no) => timer = setTimeout(() => no(new Failure("no-page")), wait));
+    // any failure ends the channel, and its end says so (gone): never a blank board or a lasting "Loading"
+    const r = await Promise.race([ch.request("GET", "/"), late]).catch(e => { ch.end(e.code || "no-page"); return null; }).finally(() => clearTimeout(timer));
+    if (!r || ch.over) return;
+    if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return ch.end("internal");
     this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
   }
   frame() { // the owner's page: an opaque origin with its own policy (frame.html), talking only through its port
