@@ -47,10 +47,10 @@ The pane holds, in order:
    **Codes match** if they are the same. The owner confirms on their side.
 5. The board opens. Next time, it opens straight away.
 
-If a browser says it may not keep this page's storage (a private window, or one that clears
-it), the loader says so at sign-in and under This device: a device key, a vouch or a code
-match done there could be lost when the page closes. The loader asks the browser to keep it
-(`navigator.storage.persist()`) when you sign in.
+The loader asks the browser to keep this page's storage (`navigator.storage.persist()`)
+when you sign in. If it hasn't promised to (a private window, or a browser that clears
+storage), This device says so, and so does one short line by the safety code and by the
+add-device code: a code match or a vouch done there could be lost with the device key.
 
 ## Connections
 
@@ -65,7 +65,7 @@ match done there could be lost when the page closes. The loader asks the browser
   connection. Also when the page comes back from the background or the network comes
   back. Never after the alarm (a changed key), removal, Close or Sign out.
 - **The signaling line** (the WebSocket to the rendezvous) can drop and come back without
-  touching an open board: a small "reconnecting…" shows in the pane until it is back, and
+  touching an open board (one new socket, after its own backoff, however many boards ask): a small "reconnecting…" shows in the pane until it is back, and
   invites sent meanwhile show then. Only the connection's own end (its channel closing,
   or the WebRTC connection failing) ends a board.
 - **What failed, in plain words**: the rendezvous refusing (named with its code, for
@@ -116,8 +116,8 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `474cc65675f24cb045842004f108ab90484c0c47be65812b9ee09584135fb0d4` |
-| `loader.js` | `9946a34ec85dfa1778d7db7c399a823f876ea0e5a3a263e91513fbf574f166f8` |
+| `index.html` | `9e036eeae85e463d5193916b281f11de121815bc332051f96c9c77430b98fc54` |
+| `loader.js` | `56a8f43d89b390075ffd14735b39299cf47fb394cc31417830f0d2a024991fca` |
 | `loader.css` | `9d7082826bce1fb1a79a4fedc026409c4e64daef16d2cd0fec15b73b198cc227` |
 | `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
 | `sw.js` | `6e2512b692318ec1b767164d7b2e58dd8c5a6de23500941be4a94312f195fbcd` |

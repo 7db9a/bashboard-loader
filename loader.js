@@ -152,10 +152,18 @@ async function rv(method, path, body) {
   return j;
 }
 
-let ws = null, wsReady = null, wsWait = 1000, offerSeq = 0;
+let ws = null, wsReady = null, wsWait = 1000, wsNext = 0, offerSeq = 0;
 const calls = new Map(), offers = new Map(), late = new Set();
-function signal() { // the one signaling socket, signed in as a guest
-  wsReady ||= new Promise((ok, no) => {
+// The one signaling socket, signed in as a guest. After it drops, a new one waits out the
+// backoff (wsNext), however many ask for it meanwhile: they all wait on that one.
+function signal() {
+  const mine = session;
+  wsReady ||= new Promise(ok => setTimeout(ok, Math.max(0, wsNext - Date.now())))
+    .then(() => mine && session === mine ? socket() : Promise.reject(new Failure("network")));
+  return wsReady;
+}
+function socket() {
+  return new Promise((ok, no) => {
     const s = ws = new WebSocket(DASH.replace(/^http/, "ws") + "/v1/ws");
     let full = false;
     s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 1, token: session.token, as: "guest" }));
@@ -182,10 +190,10 @@ function signal() { // the one signaling socket, signed in as a guest
       for (const ch of [...calls.values()]) ch.lineDropped();
       wsWait = Math.min(wsWait * 2, 60000);
       if (full) wsWait = Math.max(wsWait, 30000); // a ninth socket for this account: back off
-      setTimeout(() => session && !wsReady && signal().catch(() => {}), wsWait);
+      wsNext = Date.now() + wsWait;
+      signal().catch(() => {});
     };
   });
-  return wsReady;
 }
 const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
@@ -452,6 +460,7 @@ class Board {
       h("p", {}, `${this.owner} sees a code on their machine when this device is new. Compare the two in person or by phone, not by a message the rendezvous could carry. If ${this.owner} already knows another of your devices, compare this owner key fingerprint with the one under About on that device instead:`),
       h("p", { className: "fp" }, fp),
       h("button", { className: "primary", onclick: () => this.matched() }, "Codes match"),
+      kept ? null : h("p", { className: "hint" }, "This browser may not keep its storage: if it forgets this device, you compare the code again."),
       h("p", { className: "hint" }, "If they don't match, don't tap: close this board and tell " + this.owner + "."));
   }
   async matched() {
@@ -659,13 +668,14 @@ function signedOut() {
   queue.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
   boards.clear(); session = null; device = null; invites = []; current = null;
-  if (ws) ws.close();
+  const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
+  if (s) s.close();
   dbDel("kv", "session");
   root.classList.remove("in", "drawer"); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").textContent = "Bashboard";
-  keptHint();
 }
-async function keptHint() { const k = await storageKept(); $("#keep-in").hidden = k; $("#keep").textContent = k ? "This browser has promised to keep this page's storage." : FORGETS; }
+let kept = true;
+async function keptHint() { kept = await storageKept(); $("#keep-code").hidden = kept; $("#keep").textContent = kept ? "This browser has promised to keep this page's storage." : FORGETS; }
 async function home() {
   root.classList.add("in"); paneShown();
   $("#account").hidden = true; $("#who").textContent = session.user; note("");
@@ -749,6 +759,6 @@ async function start() {
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
   try { session = await dbGet("kv", "session"); } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
-  if (session) home(); else { $("#account").hidden = false; keptHint(); }
+  if (session) home(); else $("#account").hidden = false;
 }
 if (document.getElementById("app")) start();

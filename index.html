@@ -26,6 +26,7 @@
     <h3>Is this a new device?</h3>
     <p>If an owner's machine already knows another of your devices, it won't take this one until that device vouches for it. Copy this code to that device, under This device → Add a device:</p>
     <textarea id="my-code" readonly rows="4"></textarea> <button id="copy">Copy</button>
+    <p class="hint" id="keep-code" hidden>If this browser forgets this device, the vouch for this code is lost with it.</p>
     <h3>Add a device</h3>
     <p>Paste the code your new device shows. It is added over an open board's connection.</p>
     <textarea id="add-code" rows="4" spellcheck="false"></textarea> <button id="add">Add a device</button>
@@ -52,10 +53,9 @@
       <p id="signin-error" class="error" role="alert"></p>
     </form>
     <p class="hint">A new account needs a username (3 to 32 of a–z, 0–9, _ and -) and a password of at least 10 characters. Give the username to whoever wants to share a board with you.</p>
-    <p class="hint" id="keep-in" hidden>This browser may forget this device when the page closes (a private window, or storage it clears): a vouch or a code match done here could be lost.</p>
   </section>
   <section id="empty" hidden><p>No board open. Pick one under Your boards.</p><button type="button">Your boards</button></section>
   <div id="boards"></div>
 </main>
-<script src="loader.js" integrity="sha256-mUajTshd+hd419t8OZqCP4duoOWjomPpFRP79XTxZvg="></script>
+<script src="loader.js" integrity="sha256-Vqj0PYmzkAdf/RRzWzkpnPR/s5TMMUF4MPDSoCSZH8o="></script>
 </body></html>
