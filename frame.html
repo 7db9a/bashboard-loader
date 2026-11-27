@@ -19,6 +19,8 @@
     if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
     port = e.ports[0];
     port.onmessage = m => {
+      // the loader's word on the look and its rail, once the page said it draws its band
+      if (m.data && m.data.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: m.data.look, rail: !!m.data.rail } }));
       const r = m.data, w = r && waiting.get(r.id);
       if (!w) return;
       waiting.delete(r.id);
@@ -32,6 +34,8 @@
         waiting.set(id, { ok, no });
         port.postMessage({ v: 1, t: "req", id, method, path, body });
       }),
+      band: () => port.postMessage({ v: 1, t: "band" }), // the page draws its own top band, with room for the loader's opener
+
     });
     document.open(); document.write(d.html); document.close();
   });

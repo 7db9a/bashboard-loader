@@ -2,7 +2,7 @@
 // connects to an owner's machine over WebRTC, checks that machine's pinned key, and runs
 // the owner's board in a sandboxed frame. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "1.1.1";
+const VERSION = "1.2.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -347,6 +347,12 @@ class Channel {
 
 // ---------------------------------------------------------------- the page, in plain words
 const $ = s => document.querySelector(s);
+const SVG = "http://www.w3.org/2000/svg";
+function icon(name) { // one of index.html's symbols
+  const s = document.createElementNS(SVG, "svg"), u = document.createElementNS(SVG, "use");
+  s.setAttribute("class", "ic"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true");
+  u.setAttribute("href", "#i-" + name); s.append(u); return s;
+}
 function h(tag, props, ...kids) {
   const el = Object.assign(document.createElement(tag), props);
   el.append(...kids.flat().filter(k => k != null && k !== false));
@@ -363,7 +369,7 @@ const SAY = {
   "not-found": "That invite is gone.", "no-owner-key": "@ hasn't set up guest sharing yet.", "too-many-calls": "Too many connections to @'s machine at once.",
   removed: "@ removed you from this board.", "device-removed": "@ removed this device.",
   "pending-timeout": "@ didn't confirm the code within 10 minutes. Reconnect to see the same code again.",
-  "unknown-device": "@'s machine doesn't know this browser yet. Add it from one of your devices it knows: under This device, copy its add-device code there.",
+  "unknown-device": "@'s machine doesn't know this browser yet. Add it from one of your devices it knows: under This device → This browser, copy its add-device code there.",
   "too-many-devices": "You have the most devices @ allows (8). Ask @ to remove an old one.",
   "wrong-user": "This browser's key belongs to another account on @'s machine.",
   "bad-bind": "@'s machine refused this device's signature.", version: "@'s machine speaks another version of the guest channel.",
@@ -461,7 +467,7 @@ class Board {
     this.box.replaceChildren(
       h("h3", {}, `Compare this code with ${this.owner}`),
       h("p", { className: "code" }, group(code, 4)),
-      h("p", {}, `${this.owner} sees a code on their machine when this device is new. Compare the two in person or by phone, not by a message the rendezvous could carry. If ${this.owner} already knows another of your devices, compare this owner key fingerprint with the one under About on that device instead:`),
+      h("p", {}, `${this.owner} sees a code on their machine when this device is new. Compare the two in person or by phone, not by a message the rendezvous could carry. If ${this.owner} already knows another of your devices, compare this owner key fingerprint with the one under Owners pinned on that device instead:`),
       h("p", { className: "fp" }, fp),
       h("button", { className: "primary", onclick: () => this.matched() }, "Codes match"),
       kept ? null : h("p", { className: "hint" }, "This browser may not keep its storage: if it forgets this device, you compare the code again."),
@@ -495,7 +501,7 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; }
+  frameDrop() { if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
   booted(e) {
     if (this.port) return this.frame(); // the page reloaded or navigated itself: a fresh frame, same channel
     const mc = new MessageChannel();
@@ -503,8 +509,14 @@ class Board {
     this.port.onmessage = m => this.fromPage(m.data);
     e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: session.user, html: this.html }, "*", [mc.port2]);
   }
+  // The page says it draws its own top band, with room at its left for the loader's round
+  // opener: the board then gets the whole window. It is told the look and whether the rail is
+  // open (it needs no room for the opener then), now and on every change. Only the look of
+  // things: a page that never says so (an older dashboard) gets the loader's band instead.
+  tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
   fromPage(d) { // over whichever channel is up now: a reconnected board keeps its frame and port
     const port = this.port, ch = this.ch;
+    if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); return this.tell(); }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
     if (!allowed(this.project, d.method, d.path) || (d.body !== undefined && typeof d.body !== "string"))
@@ -558,6 +570,7 @@ function show(b) {
   for (const x of boards.values()) x.el.hidden = x !== b;
   $("#title").textContent = b ? `${b.project} · ${b.owner}` : "Bashboard";
   $("#empty").hidden = !!b || !session;
+  root.classList.toggle("board-open", !!b); root.classList.toggle("band", !!(b && b.band));
   renderBoards();
 }
 function openBoard(owner, project, look = true) {
@@ -608,18 +621,21 @@ function renderBoards() { // every board you're a guest of, the open ones, then 
   for (const i of invites) if (i.state !== "pending") rows.set(i.owner + "/" + i.project, i);
   for (const b of boards.values()) if (!rows.has(b.key)) rows.set(b.key, { owner: b.owner, project: b.project, local: true });
   const pend = invites.filter(i => i.state === "pending");
+  const line = (i, b) => { const [cls, word] = b ? b.word : ["", ""]; return h("span", { className: "bline" }, h("span", { className: "bowner" }, i.owner + "'s"), word ? h("span", { className: "chip " + cls }, word) : null); };
+  const pick = i => () => { openBoard(i.owner, i.project); if (isPhone()) closePane(); };
   $("#blist").replaceChildren(...[...rows.values()].map(i => {
-    const b = boards.get(i.owner + "/" + i.project), cur = !!b && b === current, [cls, word] = b ? b.word : ["", ""];
+    const b = boards.get(i.owner + "/" + i.project), cur = !!b && b === current;
     return h("li", { className: cur ? "current" : "" },
-      h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: () => { openBoard(i.owner, i.project); if (isPhone()) closePane(); } },
-        h("span", { className: "bname" }, i.project), h("span", { className: "bowner" }, i.owner), word ? h("span", { className: "chip " + cls }, word) : null),
-      cur ? h("div", { className: "bacts" }, h("button", { onclick: () => b.close() }, "Close"),
-        i.local ? null : act("Leave", async () => {
-          if (!confirm(`Leave ${i.owner}'s board ${i.project}? ${i.owner} would have to invite you again.`)) return;
-          await rv("POST", "/v1/invites/remove", { owner: i.owner, project: i.project, guest: session.user });
-          b.close(); showInvites();
-        })) : null);
+      h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i) }, icon("board"), h("span", { className: "bname" }, i.project), line(i, b)));
   }), ...(rows.size || pend.length ? [] : [h("li", { className: "hint" }, "No boards yet. An owner invites you by your username: ", h("b", {}, session.user), ".")]));
+  // no board open, on a phone: the same rows as a list of their own
+  $("#elist").replaceChildren(...[...rows.values()].map(i => h("li", {}, h("button", { className: "brow", onclick: pick(i) },
+    h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i, boards.get(i.owner + "/" + i.project)), icon("chev")))),
+    ...(rows.size ? [] : [h("li", { className: "hint" }, pend.length ? "An invite waits for you in ☰." : "No boards yet. An owner invites you by your username: ", pend.length ? null : h("b", {}, session.user))]));
+  $("#eline").textContent = `Signed in as ${session.user} · Sign out is in ☰`;
+  // this board: close it here, or leave it for good (an invite you accepted)
+  const cur = current, inv = cur && rows.get(cur.key);
+  $("#thisboard").hidden = !cur; $("#leaveIt").hidden = !inv || !!inv.local;
   $("#invites-h").hidden = !pend.length;
   $("#invites").replaceChildren(...pend.map(i => h("li", {},
     h("span", {}, h("b", {}, i.owner), " invites you to ", h("b", {}, i.project)),
@@ -651,6 +667,16 @@ function paneShown() {
   $("#pane").inert = isPhone() && !open;
   $("#shade").hidden = !(isPhone() && open);
   for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(open);
+  for (const b of boards.values()) b.tell();
+}
+// The look: Light, Dark, or Auto (as the device is set), remembered in this browser; the boards
+// are told it (their frames keep no storage of their own).
+const LOOKS = ["light", "dark", "auto"];
+function lookNow() { try { const v = localStorage.getItem("loader-look"); return LOOKS.includes(v) ? v : "auto"; } catch { return "auto"; } }
+function applyLook(v) {
+  if (v === "auto") delete root.dataset.theme; else root.dataset.theme = v;
+  for (const b of document.querySelectorAll("#look [data-look]")) b.ariaPressed = String(b.dataset.look === v);
+  for (const b of boards.values()) b.tell();
 }
 
 // ---------------------------------------------------------------- account, device, about
@@ -681,16 +707,17 @@ function signedOut() {
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
   if (s) s.close();
   dbDel("kv", "session");
-  root.classList.remove("in", "drawer"); paneShown(); lineUp(true);
+  root.classList.remove("in", "drawer", "board-open", "band"); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").textContent = "Bashboard";
 }
 let kept = true;
 async function keptHint() { kept = await storageKept(); $("#keep-code").hidden = kept; $("#keep").textContent = kept ? "This browser has promised to keep this page's storage." : FORGETS; }
 async function home() {
   root.classList.add("in"); paneShown();
-  $("#account").hidden = true; $("#who").textContent = session.user; note("");
+  $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = session.user; note("");
   await loadDevice(session.user);
-  $("#device-id").textContent = device.id;
+  $("#device-id").textContent = device.id; $("#deviceLine").textContent = device.label;
+  ownersCount();
   $("#label").value = device.label;
   $("#my-code").value = await addCode(device.alg, device.key, device.label);
   keptHint();
@@ -703,7 +730,7 @@ async function saveLabel() {
   const v = $("#label").value.trim();
   if (!validLabel(v)) return $("#label-error").textContent = "A label is 1 to 40 characters.";
   $("#label-error").textContent = "";
-  device.label = v; await dbPut("kv", "device:" + session.user, device);
+  device.label = v; await dbPut("kv", "device:" + session.user, device); $("#deviceLine").textContent = v;
   $("#my-code").value = await addCode(device.alg, device.key, v);
 }
 async function addDevice() {
@@ -729,6 +756,7 @@ async function about() {
   }));
   $("#hashes").replaceChildren(...rows.map(([f, x]) => h("tr", {}, h("td", {}, f), h("td", { className: "mono" }, x))));
   const pins = (await dbAll("pins")).filter(p => p.user === session.user);
+  $("#ownersN").textContent = String(pins.length);
   $("#owners").replaceChildren(...(pins.length ? await Promise.all(pins.map(async p => {
     const typed = h("input", { placeholder: `type ${p.owner} to forget`, autocomplete: "off" });
     const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.owner)); about(); } }, "Forget this key");
@@ -738,6 +766,7 @@ async function about() {
   })) : [h("li", { className: "hint" }, "None yet.")]));
 }
 
+async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.user === session.user).length); }
 async function start() {
   if (top !== self) { document.body.textContent = "The loader doesn't run inside another page."; return; }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
@@ -750,7 +779,16 @@ async function start() {
   const toggler = () => isPhone() ? $("#menu") : $("#fold");
   $("#paneClose").onclick = () => { closePane(); toggler().focus(); };
   $("#shade").onclick = closePane;
-  $("#empty button").onclick = () => setPane(true);
+  $("#emptyOpen").onclick = () => setPane(true);
+  applyLook(lookNow());
+  $("#look").onclick = e => { const b = e.target.closest("[data-look]"); if (!b) return; try { localStorage.setItem("loader-look", b.dataset.look); } catch {} applyLook(b.dataset.look); };
+  $("#closeIt").onclick = () => { if (current) current.close(); };
+  $("#leaveIt").onclick = async () => {
+    const b = current; if (!b) return;
+    if (!confirm(`Leave ${b.owner}'s board ${b.project}? ${b.owner} would have to invite you again.`)) return;
+    try { await rv("POST", "/v1/invites/remove", { owner: b.owner, project: b.project, guest: session.user }); } catch (e) { return note(say(e.code, "")); }
+    b.close(); showInvites();
+  };
   PHONE.onchange = () => { root.classList.remove("drawer"); if (history.state && history.state.pane) history.replaceState(null, ""); paneShown(); };
   addEventListener("popstate", () => isPhone() && root.classList.contains("drawer") && !(history.state && history.state.pane) && setPane(false));
   document.addEventListener("keydown", e => {
@@ -768,6 +806,7 @@ async function start() {
   $("#copy").onclick = () => navigator.clipboard.writeText($("#my-code").value).then(() => $("#copy").textContent = "Copied", () => $("#my-code").select());
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
+  $("#owners-panel").ontoggle = () => $("#owners-panel").open && about();
   try { session = await dbGet("kv", "session"); } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
   if (session) home(); else $("#account").hidden = false;
 }

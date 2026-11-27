@@ -6,36 +6,46 @@ a 12-digit safety code with the owner, and then use that owner's board. The boar
 from the owner's own machine over an encrypted WebRTC connection; this page checks that
 the machine answering is the one you pinned, and runs the board in a sandboxed frame.
 
-Version 1.1.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 1.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
-| `loader.js` | Everything the loader does (about 770 lines) |
-| `frame.html` | The frame a board runs in (about 40 lines) |
+| `loader.js` | Everything the loader does (about 800 lines) |
+| `frame.html` | The frame a board runs in (about 45 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
 | `test/` | A self-test page: the worked example of the protocol, run against `loader.js` |
 
 ## What you see
 
-Signed out, just the sign-in. Signed in, the page has the dashboard's shape and look (its
-colours and type, day and night): a pane on the left, and the open board filling the rest.
-On a laptop the pane is a rail beside the board, folded to its ☰ or open as this browser
-left it; on a phone it is a drawer over the board, opened from the ☰ in the slim bar at the
-top and closed by ✕, a tap on the strip of board beside it, Esc, back or a swipe to the left.
-The pane holds, in order:
+Signed out, just the sign-in, calm in the middle. Signed in, the page has the dashboard's
+shape and look (round two: its colours and type, Light, Dark or Auto as the device is set):
+a pane on the left, and the open board filling the rest, with **one top band, the board's**:
+the loader's round opener at its left, the board's name once and whose it is, the board's
+own round buttons at its right. On a laptop the pane is a rail beside the board, folded away
+(the opener then floats at the top left) or open as this browser left it; on a phone it is a
+drawer over the board, opened from the round opener and closed by ✕, a tap on the strip of
+board beside it, Esc, back or a swipe to the left. With no board open, a laptop shows one
+calm line beside the pane, and a phone the list of your boards itself. The pane holds quiet
+rows under small headings, in order:
 
 - **Your boards**: every board you are a guest of, across owners and projects, and the ones
-  open now; the one you are looking at is marked, and each says in a word how it stands
-  (open, connecting, waiting, compare the code, not connected). A click opens one. Under the
-  open one, **Close** (ends its connection) and **Leave** (asks the rendezvous to drop you
-  from it). **Invites** waiting for you sit below, with **Accept** and **Decline**.
-- **This device**: its id, its name, the add-device codes ("Adding a device"), and whether
-  this browser has promised to keep the page's storage.
-- **About**: the version, the file hashes this browser runs, the owners this device pinned.
-- Who is signed in, and **Sign out**.
+  open now, each with whose it is and, in a word, how it stands (open, connecting, waiting,
+  compare the code, not connected); the one you are looking at is marked. A click opens one.
+  **Invites** waiting for you sit below, with **Accept** and **Decline**.
+- **This board**, while one is open: **Close it** (here only: ends its connection) and
+  **Leave it** (for good: asks the rendezvous to drop you from it; the owner would have to
+  invite you again).
+- **This device**: **This browser** (its id, its name, the add-device codes, "Adding a
+  device", and whether this browser has promised to keep the page's storage) and **Owners
+  pinned** (each owner's key fingerprint, and Forget), each opening in place.
+- **Settings**: **Look** (Light, Dark, Auto; the boards follow it), **About the loader** (the
+  version and the file hashes this browser runs) and **Sign out**, with who is signed in.
+
+A board page from before 1.2.0's dashboard draws no band of its own for the opener; the
+loader then keeps its own band above it on a phone, and the opener beside it on a laptop.
 
 ## How a guest starts
 
@@ -112,17 +122,17 @@ logged.
 
 ## The files and their hashes
 
-Compare these with the ones the loader computes under **About** (from the files your
+Compare these with the ones the loader computes under **About the loader** (from the files your
 browser is actually running), or with `sha256sum` on a copy you fetched yourself:
 
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `f5c7c96a4aa0dedf3a9867d5afffee0fbf6a732f4381f6e2bec52318ada36d67` |
-| `loader.js` | `6c77de05cfcd911167d3e0b93841d29e7e3ae30c20bd0c44fb5d9178fcff8d96` |
-| `loader.css` | `9d7082826bce1fb1a79a4fedc026409c4e64daef16d2cd0fec15b73b198cc227` |
-| `frame.html` | `a2ae73d7edf4db732dd7ac1322e521d3472f0bfbfd53cde4af4d96aad2a9149a` |
-| `sw.js` | `a5ab8992b4fd9e2f2c3bb9835378a673c5c32fb4854a8df1b84cf9dc4bfeba56` |
+| `index.html` | `cfd07aecb5b35982d0bbcf2e2136ce9a2523c790ed9243af70093bba86371fcb` |
+| `loader.js` | `028a05fe14df744505ac4d7a279350e7f6b2bb257150f144a29c4db08cd73ed2` |
+| `loader.css` | `a76fcacaed3aac2cf52faf239696d22b6fe66dd2dca93bb99e94e581fd5273bc` |
+| `frame.html` | `b5c047db53c9ae3daa609edb0482d3f2a8581ffd13a36b94168b2caf78249ddd` |
+| `sw.js` | `7299677c6cb5ccda8e42921c86546782c44db3be127e68e4c0234e62d3766e16` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
@@ -133,7 +143,7 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 
 The loader's own policy is strict and lives in a `<meta>` tag (GitHub Pages can't send
 headers): `default-src 'none'`, scripts and styles only from this site, network only to
-the rendezvous (and this site, for the hashes under About).
+the rendezvous (and this site, for the hashes under About the loader).
 
 A board is one HTML file with inline scripts and styles. A `srcdoc` frame would inherit
 the loader's policy, which blocks them; loosening the loader's policy to let them run
@@ -172,8 +182,18 @@ A board finds `window.DASH_LOADER` when it runs inside the loader:
 
 ```js
 DASH_LOADER = { v: 1, owner: "ann", project: "demo", user: "bo",
-                request(method, path, body) }   // → Promise of {status, type, body}
+                request(method, path, body),    // → Promise of {status, type, body}
+                band() }                        // since 1.2.0: "I draw the top band"
 ```
+
+`band()` (since 1.2.0; a board checks that it is there) says the board draws its own top
+band with the opener's place kept free at its left (48 px round; 14 px from the left and 12 px
+from the top on a laptop, 12 and 11 under the safe area on a phone: the dashboard's own band): the loader then gives it the whole window and floats its round opener over
+that place. From then on the loader tells the frame its Look and whether the rail is open
+(the band needs no room for the opener then), as a `dash-loader` event on the frame's
+window with `detail: {look: "light" | "dark" | "auto", rail}`. It is only about the look of
+things: the opener stays the loader's own element, over the frame, so a board can't hide it
+or stand in for it.
 
 `request` takes `GET`, `POST` or `DELETE`, a path, and a body string (JSON text) or
 nothing; it resolves with the HTTP status, content type and body text of the answer, and
@@ -187,8 +207,8 @@ Between `frame.html` and the loader, over the port, every message carries `v: 1`
 | --- | --- |
 | frame → loader (window) | `{t: "boot"}`, once |
 | loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port |
-| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}` |
-| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}` |
+| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}` |
+| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}` |
 
 The loader sends on only the methods and paths a board needs, for that frame's project
 (`GET /`, `/index.html`, `/p/P`, `/api/projects`, `/api/p/P/state`,
@@ -209,10 +229,10 @@ the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
   device's key (never taken from the connection), and the owner key's fingerprint. The
   board loads only once you have tapped **Codes match** and the owner's machine has
   confirmed this device. A device added by one of yours (below) is confirmed at once by
-  the owner's machine; compare the owner key's fingerprint with the one under **About** on
-  your other device before you tap.
+  the owner's machine; compare the owner key's fingerprint with the one under **Owners
+  pinned** on your other device before you tap.
 - **Replacing a pin.** If an owner tells you, in person or by phone, that they set up
-  their machine again, open **About**, find them under "Owners this device pinned", type
+  their machine again, open **Owners pinned** (under This device), find them, type
   their username and tap **Forget this key**. The next connection pins the new key, and
   you compare the code again. Never do this because the loader said the key changed: that
   is exactly what an attack looks like.
@@ -220,7 +240,7 @@ the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
 ## Adding a device
 
 Once an owner's machine knows one of your devices, it won't trust a new one on first use;
-one of yours vouches for it. On the **new** device, open **This device** in the pane and copy its
+one of yours vouches for it. On the **new** device, open **This browser** (under This device) in the pane and copy its
 add-device code. On a device the owner already knows, with a board open, paste it under
 **Add a device**; the loader shows the new device's id (check that the new device shows
 the same), and sends the vouching message over that board's connection. Then tap
@@ -250,7 +270,7 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 
 1. Read `index.html`, `loader.js`, `frame.html` and `sw.js`. Nothing else runs.
 2. Check that the hashes above match the files in this repository, and that the ones
-   under **About** match them in your browser.
+   under **About the loader** match them in your browser.
 3. Check `index.html`'s SRI attributes: `openssl dgst -sha256 -binary loader.js | base64`.
 4. The owners' machines check the live site daily against the hashes their owner accepted.
 
