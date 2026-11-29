@@ -1,18 +1,19 @@
-// The Bashboard loader. It signs you in to the rendezvous, keeps this browser's device key,
-// connects to an owner's machine over WebRTC, checks that machine's pinned key, and runs
-// the owner's board in a sandboxed frame. README.md says what it trusts and how to audit it.
+// The Bashboard loader, version 2: a guest's key is her account, an invite is a code she
+// sends, and an owner's board arrives sealed with the code's secret. There are no
+// usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "1.2.0";
+const VERSION = "2.0.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
 const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8;
 
 // ---------------------------------------------------------------- bytes and crypto
-const enc = new TextEncoder();
+const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
 const join = (...a) => a.join("\n");
 const hex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
-const group = (s, n) => s.match(new RegExp(`.{1,${n}}`, "g")).join(" ");
+const group = (s, n) => (s.match(new RegExp(`.{1,${n}}`, "g")) || []).join(" ");
+const concat = (...a) => { const out = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let at = 0; for (const x of a) { out.set(x, at); at += x.length; } return out; };
 function b64(b) { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); }
 function unb64(s) { // only standard padded base64, and only its one spelling of the bytes
   if (typeof s !== "string" || s.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error("bad base64");
@@ -43,14 +44,17 @@ async function verifyOwner(key, sig, msg) { // the owner always signs with Ed255
     return await crypto.subtle.verify(SIGN.ed25519, k, s, enc.encode(msg));
   } catch { return false; }
 }
-const bindMessage = (role, owner, user, project, ownFP, peerFP, peerNonce) =>
-  join("dash-bind-v1", role, owner, user, project, ownFP, peerFP, peerNonce);
-const deviceMessage = (ownerNonce, user, alg, key, label) => join("dash-device-v1", ownerNonce, user, alg, key, label);
+const accountID = async (alg, key) => hex((await sha256(alg + "\n" + key)).slice(0, 16));
+const shortID = id => String(id || "").slice(0, 16);
+const bindMessage = (role, owner, guest, project, ownFP, peerFP, peerNonce) =>
+  join("dash-bind-v2", role, owner, guest, project, ownFP, peerFP, peerNonce);
+const spentMessage = (owner, guest, project, hash) => join("dash-spent-v2", owner, guest, project, hash);
+const deviceMessage = (ownerNonce, owner, oldGuest, alg, key, label, hash) =>
+  join("dash-device-v2", ownerNonce, owner, oldGuest, alg, key, label, hash);
 async function safetyCode(ownerKey, alg, key) {
-  const d = await sha256(join("dash-safety-v1", ownerKey, alg, key));
+  const d = await sha256(join("dash-safety-v2", ownerKey, alg, key));
   return (BigInt("0x" + hex(d.slice(0, 8))) % 1000000000000n).toString().padStart(12, "0");
 }
-const deviceId = async (alg, key) => hex((await sha256(join(alg, key))).slice(0, 8));
 const ownerFingerprint = async key => group(hex((await sha256(unb64(key))).slice(0, 16)), 4);
 function sdpFingerprint(sdp) { // the sha-256 a=fingerprint line, as "sha-256 AB:CD:…"
   for (const line of String(sdp || "").split(/\r?\n/)) {
@@ -62,42 +66,248 @@ function sdpFingerprint(sdp) { // the sha-256 a=fingerprint line, as "sha-256 AB
 const validLabel = s => typeof s === "string" && s.isWellFormed() && s === s.trim() &&
   !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(s) && [...s].length >= 1 && [...s].length <= 40;
 
-// The add-device code: one line a new device shows and an old one pastes in.
-async function addCode(alg, key, label) {
-  return `dash-add-v1 ${alg} ${key} ${hex((await sha256(join("dash-add-v1", alg, key, label))).slice(0, 4))} ${label}`;
-}
-async function parseAddCode(text) {
-  const m = /^dash-add-v1 (ed25519|p256) (\S+) ([0-9a-f]{8}) (.+)$/.exec(String(text).trim());
-  if (!m) return null;
-  const [, alg, key, , label] = m;
-  try { if (unb64(key).length !== KEYLEN[alg]) return null; } catch { return null; }
-  return validLabel(label) && (await addCode(alg, key, label)) === m[0] ? { alg, key, label } : null;
-}
-
-// Which requests a board may send: link/PROTOCOL.md "Paths", for its own project only.
-function allowed(project, method, path) {
-  if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
-  const p = path === "/" ? [] : path.slice(1).split("/");
-  if (p.some(s => s === "" || s === "." || s === "..")) return false;
-  const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
-  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*");
-  if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat");
-  return method === "DELETE" && is("api", "p", project, "notes", "*");
-}
-
-// A frame with a body, split so each encoded piece fits MAX_FRAME, cut between characters.
-function pieces(head, body) {
-  const whole = JSON.stringify(body === undefined ? head : { ...head, body });
-  if (enc.encode(whole).length <= MAX_FRAME) return [whole];
-  const out = [], room = f => MAX_FRAME - enc.encode(JSON.stringify({ ...f, body: "" })).length;
-  let f = { ...head, more: true }, left = room(f), cur = "";
-  for (const ch of body) {
-    const n = ch >= " " && ch < "\x7f" && ch !== '"' && ch !== "\\" ? 1 : enc.encode(JSON.stringify(ch)).length - 2;
-    if (n > left) { out.push(JSON.stringify({ ...f, body: cur })); f = { t: "cont", id: head.id, more: true }; left = room(f); cur = ""; }
-    cur += ch; left -= n;
+// ---------------------------------------------------------------- the BB1 code
+const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+function base32(bytes) {
+  let out = "", buf = 0, bits = 0;
+  for (const b of bytes) {
+    buf = (buf << 8) | b; bits += 8;
+    while (bits >= 5) { bits -= 5; out += CROCK[(buf >> bits) & 31]; }
+    buf &= (1 << bits) - 1;
   }
-  delete f.more;
-  return [...out, JSON.stringify({ ...f, body: cur })];
+  if (bits) out += CROCK[(buf << (5 - bits)) & 31];
+  return out;
+}
+function base32Decode(s) {
+  let norm = "";
+  for (let ch of s.toUpperCase()) {
+    if ("- \t\n\r".includes(ch)) continue;
+    if (ch === "I" || ch === "L") ch = "1";
+    if (ch === "O") ch = "0";
+    if (!CROCK.includes(ch)) throw new Error("bad code character");
+    norm += ch;
+  }
+  const out = []; let buf = 0, bits = 0;
+  for (const ch of norm) {
+    buf = (buf << 5) | CROCK.indexOf(ch); bits += 5;
+    if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 255); buf &= (1 << bits) - 1; }
+  }
+  if (bits && buf) throw new Error("bad code tail");
+  if (base32(Uint8Array.from(out)) !== norm) throw new Error("bad code spelling");
+  return Uint8Array.from(out);
+}
+function truncateName(name) {
+  if (typeof name !== "string" || !name.isWellFormed()) throw new Error("bad name");
+  for (const ch of name) { const c = ch.codePointAt(0); if (c < 0x20 || c === 0x7f || (c >= 0x80 && c < 0xa0)) throw new Error("bad name"); }
+  const b = enc.encode(name);
+  if (b.length <= 24) return b;
+  let n = 24; while (n > 0 && (b[n] & 0xc0) === 0x80) n--;
+  return b.slice(0, n);
+}
+async function encodeCode(guestID, secret, name) {
+  const nb = truncateName(name);
+  const payload = concat(hexBytes(guestID), secret, Uint8Array.of(nb.length), nb);
+  const sum = (await sha256(concat(enc.encode("dash-code-check-v2\n"), payload))).slice(0, 2);
+  return "BB1-" + base32(concat(payload, sum)).match(/.{1,4}/g).join("-");
+}
+async function decodeCode(text) {
+  const s = String(text || "").trim(), up = s.toUpperCase();
+  if (!up.startsWith("BB1")) throw new Error("not a BB1 code");
+  const raw = base32Decode(up.slice(3).replace(/^-/, ""));
+  if (raw.length < 16 + 16 + 1 + 2) throw new Error("code too short");
+  const nameLen = raw[32];
+  if (nameLen > 24) throw new Error("name too long");
+  if (raw.length !== 16 + 16 + 1 + nameLen + 2) throw new Error("bad code length");
+  const payload = raw.slice(0, raw.length - 2);
+  const sum = (await sha256(concat(enc.encode("dash-code-check-v2\n"), payload))).slice(0, 2);
+  if (raw[raw.length - 2] !== sum[0] || raw[raw.length - 1] !== sum[1]) throw new Error("checksum");
+  let name; try { name = dec.decode(payload.slice(33)); } catch { throw new Error("bad name"); }
+  for (const ch of name) { const c = ch.codePointAt(0); if (c < 0x20 || c === 0x7f || (c >= 0x80 && c < 0xa0)) throw new Error("bad name"); }
+  return { guestID: hex(payload.slice(0, 16)), secret: payload.slice(16, 32), name };
+}
+const codeHash = async secret => hex(await sha256(concat(enc.encode("dash-code-hash-v2\n"), secret)));
+
+// Whether a board needs the 12-digit comparison before it may be accepted. The code was
+// copied or sent (shared), so even a qr or vouch invite must be compared: a downgrade
+// cannot make the loader skip it.
+function needsCompare({ via, shared, twice, sameName }) {
+  if (via === "vouch" && !shared && !twice && !sameName) return false;
+  return via === "code" || !!shared || !!twice || !!sameName;
+}
+// What a board on an already-spent code is: an exact replay (ignore), another vouch on a
+// vouch code (allowed), the board that spent it (first), a second one (spend and flag), or
+// one already flagged (flag).
+function spentDecision({ vouch, shared, via, exactReplay, first, twice }) {
+  if (exactReplay) return "ignore";
+  if (vouch && via === "vouch") return "vouch";
+  if (first) return "first";
+  return twice ? "flag" : "spend";
+}
+
+// ---------------------------------------------------------------- the sealed invite
+async function inviteAAD(guestID, ownerID, projectID) {
+  const label = enc.encode("dash-invite-seal-v2\n");
+  return concat(label, Uint8Array.of(1), hexBytes(guestID), hexBytes(ownerID), hexBytes(projectID));
+}
+function hexBytes(s) {
+  if (!/^[0-9a-f]{32}$/.test(s)) throw new Error("bad id");
+  return Uint8Array.from(s.match(/../g), x => parseInt(x, 16));
+}
+async function sealKey(secret) {
+  const k = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("dash-invite-seal-v2"), info: enc.encode("dash-invite-seal-v2") },
+    k, 256));
+}
+async function sealInvite(secret, seal, nonce) {
+  nonce = nonce || crypto.getRandomValues(new Uint8Array(12));
+  const aad = await inviteAAD(seal.guestID, seal.ownerID, seal.projectID);
+  const plain = { v: 2, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
+    project_id: seal.projectID, project_name: seal.projectName, nonce: seal.nonce, via: seal.via };
+  if (seal.vouchFrom) plain.vouch_from = seal.vouchFrom;
+  const k = await crypto.subtle.importKey("raw", await sealKey(secret), "AES-GCM", false, ["encrypt"]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, k, enc.encode(JSON.stringify(plain))));
+  return b64(concat(nonce, ct));
+}
+async function openInvite(secret, blob, guestID, ownerID, projectID) {
+  try {
+    const raw = unb64(blob);
+    if (raw.length < 12 + 16) return null;
+    const aad = await inviteAAD(guestID, ownerID, projectID);
+    const k = await crypto.subtle.importKey("raw", await sealKey(secret), "AES-GCM", false, ["decrypt"]);
+    const plain = dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: aad, tagLength: 128 }, k, raw.slice(12))));
+    const s = JSON.parse(plain);
+    if (!s || s.v !== 2 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
+    if (typeof s.owner_key !== "string" || await accountID("ed25519", s.owner_key) !== ownerID) return null;
+    if (typeof s.owner_name !== "string" || !s.owner_name || typeof s.project_name !== "string" || !s.project_name) return null;
+    if (typeof s.nonce !== "string" || unb64(s.nonce).length !== 16) return null;
+    if (!["code", "qr", "vouch"].includes(s.via)) return null;
+    if (s.via !== "vouch" && s.vouch_from) return null;
+    return { ...s, guest_id: guestID };
+  } catch { return null; }
+}
+
+// ---------------------------------------------------------------- QR (byte mode, ECC M, versions 1–10)
+const QR_BLOCKS = { 1: [26, 10, 1, 16, 0, 0], 2: [44, 16, 1, 28, 0, 0], 3: [70, 26, 1, 44, 0, 0], 4: [100, 18, 2, 32, 0, 0],
+  5: [134, 24, 2, 43, 0, 0], 6: [172, 16, 4, 27, 0, 0], 7: [196, 18, 4, 31, 0, 0], 8: [242, 22, 2, 38, 2, 39],
+  9: [292, 22, 3, 36, 2, 37], 10: [346, 26, 4, 43, 1, 44] };
+const QR_ALIGN = { 1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50] };
+function gfMul(a, b) { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11d); z ^= ((b >>> i) & 1) * a; } return z & 255; }
+function rsGen(deg) { let g = [1]; for (let i = 0; i < deg; i++) { const ng = new Array(g.length + 1).fill(0); for (let j = 0; j < g.length; j++) { ng[j] ^= gfMul(g[j], 1); ng[j + 1] ^= gfMul(g[j], gfPow(2, i)); } g = ng; } return g; }
+function gfPow(a, n) { let z = 1; for (let i = 0; i < n; i++) z = gfMul(z, a); return z; }
+function rsRemainder(data, deg) { const gen = rsGen(deg), rem = new Array(deg).fill(0); for (const b of data) { const f = b ^ rem[0]; rem.shift(); rem.push(0); for (let j = 0; j < deg; j++) rem[j] ^= gfMul(gen[j + 1], f); } return rem; }
+function qrSvg(text) {
+  const bytes = enc.encode(text);
+  let ver = 1;
+  for (; ver <= 10; ver++) if (bytes.length <= QR_BLOCKS[ver][3] * QR_BLOCKS[ver][2] + QR_BLOCKS[ver][5] * QR_BLOCKS[ver][4] - 2) break;
+  if (ver > 10) throw new Error("QR too long");
+  const [total, ecLen, b1, d1, b2, d2] = QR_BLOCKS[ver];
+  const size = 17 + 4 * ver, mod = Array.from({ length: size }, () => Array(size).fill(false));
+  const fn = Array.from({ length: size }, () => Array(size).fill(false));
+  const set = (x, y, v) => { if (x >= 0 && y >= 0 && x < size && y < size) { mod[y][x] = !!v; fn[y][x] = true; } };
+  const finder = (x, y) => { for (let dy = -1; dy <= 7; dy++) for (let dx = -1; dx <= 7; dx++) {
+    const d = Math.max(Math.abs(dx - 3), Math.abs(dy - 3));
+    set(x + dx, y + dy, d !== 2 && d !== 4);
+  } };
+  finder(0, 0); finder(size - 7, 0); finder(0, size - 7);
+  for (let i = 8; i < size - 8; i++) { set(i, 6, i % 2 === 0); set(6, i, i % 2 === 0); }
+  for (const ax of QR_ALIGN[ver]) for (const ay of QR_ALIGN[ver]) {
+    if ((ax === 6 && ay === 6) || (ax === 6 && ay === size - 7) || (ax === size - 7 && ay === 6)) continue;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+  }
+  set(8, size - 8, true);
+  const reserveFormat = () => {
+    for (let i = 0; i < 9; i++) {
+      if (i !== 6) { set(8, i, false); set(i, 8, false); }
+    }
+    for (let i = 0; i < 8; i++) set(size - 1 - i, 8, false);
+    for (let i = 0; i < 7; i++) set(8, size - 1 - i, false);
+    set(8, 8, false);
+  };
+  reserveFormat();
+  if (ver >= 7) for (let i = 0; i < 18; i++) { set(size - 11 + i % 3, Math.floor(i / 3), false); set(Math.floor(i / 3), size - 11 + i % 3, false); }
+  // data codewords
+  const bits = [];
+  const push = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >> i) & 1); };
+  push(4, 4); push(bytes.length, 8); for (const b of bytes) push(b, 8);
+  const cap = d1 * b1 + d2 * b2;
+  for (let i = 0; i < 4 && bits.length < cap * 8; i++) bits.push(0);
+  while (bits.length % 8) bits.push(0);
+  const data = []; for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(""), 2));
+  for (let i = 0; data.length < cap; i++) data.push(i % 2 ? 0x11 : 0xec);
+  const blocks = [], eccs = [];
+  let at = 0;
+  for (let i = 0; i < b1; i++) { blocks.push(data.slice(at, at + d1)); at += d1; }
+  for (let i = 0; i < b2; i++) { blocks.push(data.slice(at, at + d2)); at += d2; }
+  for (const b of blocks) eccs.push(rsRemainder(b, ecLen));
+  const cw = [];
+  for (let i = 0; i < Math.max(...blocks.map(b => b.length)); i++) for (const b of blocks) if (i < b.length) cw.push(b[i]);
+  for (let i = 0; i < ecLen; i++) for (const e of eccs) cw.push(e[i]);
+  const dataBits = []; for (const b of cw) for (let i = 7; i >= 0; i--) dataBits.push((b >> i) & 1);
+  // placement
+  let bi = 0, up = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      const y = up ? size - 1 - vert : vert;
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        if (!fn[y][x] && bi < dataBits.length) { mod[y][x] = !!dataBits[bi++]; }
+      }
+    }
+    up = !up;
+  }
+  const masks = [
+    (x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0,
+    (x, y) => (x + y) % 3 === 0, (x, y) => (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0,
+    (x, y) => (x * y) % 2 + (x * y) % 3 === 0, (x, y) => ((x * y) % 2 + (x * y) % 3) % 2 === 0,
+    (x, y) => ((x + y) % 2 + (x * y) % 3) % 2 === 0];
+  const apply = mask => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && masks[mask](x, y)) mod[y][x] = !mod[y][x]; };
+  const format = mask => {
+    const data = (0 << 3) | mask; // ECC M
+    let rem = data << 10;
+    for (let i = 14; i >= 10; i--) if ((rem >> i) & 1) rem ^= 0x537 << (i - 10);
+    const f = ((data << 10) | rem) ^ 0x5412;
+    for (let i = 0; i < 15; i++) {
+      const b = ((f >> i) & 1) === 1;
+      if (i < 6) set(8, i, b); else if (i < 8) set(8, i + 1, b); else if (i === 8) set(7, 8, b); else set(14 - i, 8, b);
+      if (i < 8) set(size - 1 - i, 8, b); else set(8, size - 15 + i, b);
+    }
+  };
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const v = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) { const b = ((v >> i) & 1) === 1, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, b); set(c, a, b); }
+  }
+  const penalty = () => {
+    let p = 0;
+    for (let y = 0; y < size; y++) { let run = 1; for (let x = 1; x < size; x++) { if (mod[y][x] === mod[y][x - 1]) run++; else { if (run >= 5) p += 3 + run - 5; run = 1; } } if (run >= 5) p += 3 + run - 5; }
+    for (let x = 0; x < size; x++) { let run = 1; for (let y = 1; y < size; y++) { if (mod[y][x] === mod[y - 1][x]) run++; else { if (run >= 5) p += 3 + run - 5; run = 1; } } if (run >= 5) p += 3 + run - 5; }
+    for (let y = 0; y < size - 1; y++) for (let x = 0; x < size - 1; x++) if (mod[y][x] === mod[y][x + 1] && mod[y][x] === mod[y + 1][x] && mod[y][x] === mod[y + 1][x + 1]) p += 3;
+    const pat = [true, false, true, true, true, false, true, false, false, false, false];
+    const find = arr => { let n = 0; for (let i = 0; i + 11 <= arr.length; i++) if (pat.every((v, j) => arr[i + j] === v)) n++; return n; };
+    for (let y = 0; y < size; y++) p += 40 * find(mod[y]);
+    for (let x = 0; x < size; x++) p += 40 * find(mod.map(r => r[x]));
+    let dark = 0; for (const r of mod) for (const v of r) dark += v ? 1 : 0;
+    p += 10 * Math.floor(Math.abs(dark * 100 / (size * size) - 50) / 5);
+    return p;
+  };
+  let best = 0, bestP = Infinity;
+  for (let m = 0; m < 8; m++) { apply(m); format(m); const p = penalty(); if (p < bestP) { bestP = p; best = m; } apply(m); }
+  apply(best); format(best);
+  const q = 4, n = size + q * 2;
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges" role="img" aria-label="QR code">`;
+  for (let y = 0; y < size; y++) {
+    let x = 0;
+    while (x < size) {
+      if (!mod[y][x]) { x++; continue; }
+      let w = 1; while (x + w < size && mod[y][x + w]) w++;
+      svg += `<rect x="${x + q}" y="${y + q}" width="${w}" height="1"/>`;
+      x += w;
+    }
+  }
+  return svg + "</svg>";
 }
 
 // ---------------------------------------------------------------- storage (IndexedDB)
@@ -118,11 +328,12 @@ const dbPut = (s, k, v) => idb(s, "readwrite", o => o.put(v, k));
 const dbDel = (s, k) => idb(s, "readwrite", o => o.delete(k));
 const dbAll = s => idb(s, "readonly", o => o.getAll());
 
-let session = null, device = null; // {user, token}; {alg, key, priv, label, id} for this user on this browser
-async function loadDevice(user) {
-  device = await dbGet("kv", "device:" + user);
-  if (!device) { device = { ...(await newDeviceKey()), label: defaultLabel() }; await dbPut("kv", "device:" + user, device); }
-  device.id = await deviceId(device.alg, device.key);
+let session = null, device = null, name = ""; // session {id, token, expires}; device {alg,key,priv,label,id}
+let activeCode = null, spentCodes = [], freshLine = "";
+async function loadDevice() {
+  device = await dbGet("kv", "device");
+  if (!device) { device = { ...(await newDeviceKey()), label: defaultLabel() }; await dbPut("kv", "device", device); }
+  device.id = await accountID(device.alg, device.key);
 }
 function defaultLabel() {
   const ua = navigator.userAgent, os = /Android|iPhone|iPad|Mac|Windows|CrOS|Linux/.exec(ua), br = /Firefox|Edg|Chrome|Safari/.exec(ua);
@@ -136,17 +347,61 @@ async function certificate() { // a stable DTLS certificate, renewed before it r
   }
   return c;
 }
-const pinKey = owner => session.user + " " + owner;
+const pinKey = ownerID => ownerID;
+async function newCode(shared = false) {
+  return { secret: b64(crypto.getRandomValues(new Uint8Array(16))), shared, createdAt: new Date().toISOString() };
+}
+async function ensureCode() {
+  activeCode = await dbGet("kv", "activeCode");
+  if (!activeCode) { activeCode = await newCode(); await dbPut("kv", "activeCode", activeCode); }
+  spentCodes = (await dbGet("kv", "spentCodes")) || [];
+  return activeCode;
+}
+async function rotateCode(ownerName, firstOwnerID, firstProjectID, vouch = false) {
+  if (!activeCode) await ensureCode();
+  const entry = { secret: activeCode.secret, shared: activeCode.shared, firstOwnerID, firstProjectID,
+    accepted: [], twice: false, vouch, createdAt: new Date().toISOString() };
+  spentCodes = [entry, ...spentCodes].slice(0, 20);
+  await dbPut("kv", "spentCodes", spentCodes);
+  activeCode = await newCode();
+  await dbPut("kv", "activeCode", activeCode);
+  freshLine = `Your last code was used by ${ownerName}. This one is new, for the next person.`;
+}
+async function markAccepted(secret, ownerID, projectID) {
+  const s = spentCodes.find(x => x.secret === secret);
+  if (s && !s.accepted.some(([o, p]) => o === ownerID && p === projectID)) { s.accepted.push([ownerID, projectID]); await dbPut("kv", "spentCodes", spentCodes); }
+}
+async function markTwice(secret) {
+  const s = spentCodes.find(x => x.secret === secret);
+  if (s && !s.twice) { s.twice = true; await dbPut("kv", "spentCodes", spentCodes); }
+}
 
 // ---------------------------------------------------------------- the rendezvous
-class Failure extends Error { constructor(code, rv) { super(code); this.code = code; this.rv = rv; } } // rv: the rendezvous' refusal
-async function rv(method, path, body) {
+class Failure extends Error { constructor(code, rv) { super(code); this.code = code; this.rv = rv; } }
+async function refreshSession() {
+  if (!session) throw new Failure("unauthorized");
+  const ch = await fetch(DASH + "/v2/auth/challenge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: session.id }), credentials: "omit", cache: "no-store" });
+  const j = await ch.json().catch(() => ({}));
+  if (!ch.ok || !j.challenge) throw new Failure(j.error || "network");
+  const sig = await sign(device, join("dash-signin-v2", session.id, j.challenge));
+  const r = await fetch(DASH + "/v2/auth", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", cache: "no-store",
+    body: JSON.stringify({ id: session.id, alg: device.alg, key: device.key, challenge: j.challenge, sig }) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok || !out.token) throw new Failure(out.error || "unauthorized");
+  session = { id: out.id, token: out.token, expires: out.expires };
+  await dbPut("kv", "session", session);
+}
+async function rv(method, path, body, retry = true) {
   const headers = { "Content-Type": "application/json" };
   if (session) headers.Authorization = "Bearer " + session.token;
   let r;
   try { r = await fetch(DASH + path, { method, headers, body: body && JSON.stringify(body), credentials: "omit", cache: "no-store" }); }
   catch { throw new Failure("network"); }
   const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && retry && session) {
+    try { await refreshSession(); } catch { signedOut(); throw new Failure("unauthorized"); }
+    return rv(method, path, body, false);
+  }
   if (r.status === 401 && j.error === "unauthorized" && session) signedOut();
   if (!r.ok) throw new Failure(j.error || "http-" + r.status, true);
   return j;
@@ -154,8 +409,6 @@ async function rv(method, path, body) {
 
 let ws = null, wsReady = null, wsWait = 1000, wsNext = 0, offerSeq = 0;
 const calls = new Map(), offers = new Map(), late = new Set();
-// The one signaling socket, signed in as a guest. After it drops, a new one waits out the
-// backoff (wsNext), however many ask for it meanwhile: they all wait on that one.
 function signal() {
   const mine = session;
   wsReady ||= new Promise(ok => setTimeout(ok, Math.max(0, wsNext - Date.now())))
@@ -164,15 +417,15 @@ function signal() {
 }
 function socket() {
   return new Promise((ok, no) => {
-    const s = ws = new WebSocket(DASH.replace(/^http/, "ws") + "/v1/ws");
+    const s = ws = new WebSocket(DASH.replace(/^http/, "ws") + "/v2/ws");
     let full = false;
-    s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 1, token: session.token, as: "guest" }));
+    s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 2, token: session.token, role: "guest" }));
     s.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); } // invites sent while the line was down show now
+      if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); }
       else if (m.type === "invite" || m.type === "routing-removed") showInvites();
       else if (m.type === "offer-sent" && offers.has(m.id)) offers.get(m.id).ok(m.call);
-      else if (m.type === "offer-sent" && late.delete(m.id)) s.send(JSON.stringify({ type: "bye", call: m.call, reason: "hangup" })); // given up on: end it
+      else if (m.type === "offer-sent" && late.delete(m.id)) s.send(JSON.stringify({ type: "bye", call: m.call, reason: "hangup" }));
       else if (m.type === "error" && offers.has(m.id)) offers.get(m.id).no(new Failure(m.code, true));
       else if (m.type === "error" && m.code === "too-many-sockets") full = true;
       else if (calls.has(m.call)) calls.get(m.call).signaled(m);
@@ -183,13 +436,11 @@ function socket() {
       no(new Failure("network"));
       if ([4001, 4003].includes(e.code)) return signedOut();
       if (!session) return;
-      // The rendezvous forgot this socket's calls. A board whose channel is open keeps it; one
-      // still setting up ends and waits its turn again; nothing else on screen changes.
       lineUp(false);
       for (const o of offers.values()) o.no(new Failure("signaling"));
       for (const ch of [...calls.values()]) ch.lineDropped();
       wsWait = Math.min(wsWait * 2, 60000);
-      if (full) wsWait = Math.max(wsWait, 30000); // a ninth socket for this account: back off
+      if (full) wsWait = Math.max(wsWait, 30000);
       wsNext = Date.now() + wsWait;
       signal().catch(() => {});
     };
@@ -199,41 +450,37 @@ const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
 const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added"]);
-// How far set-up got says what failed when the connection ends without a word: the offer
-// never reached the owner (the signaling line went), no answer, no route (ICE, TURN), the
-// handshake (DTLS, hello and bind), or a connection that was up and dropped.
 const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
-const ENDS = new Set(["removed", "hangup", "too-many-calls"]); // bye reasons that end an open channel too
+const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
 class Channel {
   constructor(board) {
     Object.assign(this, { board, next: 1, wait: new Map(), queue: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous" });
-    this.settled = new Promise(ok => this.settle = ok); // set-up is over: the owner answered (pending, ready), or the channel ended
+    this.settled = new Promise(ok => this.settle = ok);
   }
   async open() {
-    const { owner, project } = this.board;
-    const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v1/turn", { owner, project }), certificate()]);
+    const { ownerID, projectID } = this.board;
+    const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
     if (this.over) return;
     const pc = this.pc = new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert] });
-    const dc = this.dc = pc.createDataChannel("dash-v1");
+    const dc = this.dc = pc.createDataChannel("dash-v2");
     this.nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
     pc.onicecandidate = e => this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
     pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
     pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.lost();
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
     dc.onopen = () => { this.dcOpen = true; this.hello(); };
-    // frames are handled in order, and an ending error queued before the close still counts
     const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
     dc.onclose = () => then(() => this.lost());
     dc.onmessage = e => then(() => this.frame(e.data));
     this.later = then;
     await pc.setLocalDescription(await pc.createOffer());
     if (this.over) return;
-    if (s.readyState !== 1) throw new Failure("signaling"); // the line went while this set up
+    if (s.readyState !== 1) throw new Failure("signaling");
     const id = "o" + ++offerSeq;
     try {
       this.call = await new Promise((ok, no) => {
         offers.set(id, { ok, no }); setTimeout(() => { if (offers.has(id)) { late.add(id); no(new Failure("signaling")); } }, 15000);
-        s.send(JSON.stringify({ type: "offer", id, owner, project, sdp: pc.localDescription.toJSON() }));
+        s.send(JSON.stringify({ type: "offer", id, owner_id: ownerID, project_id: projectID, sdp: pc.localDescription.toJSON() }));
       });
     } finally { offers.delete(id); }
     if (this.over) return sendSignal({ type: "bye", call: this.call, reason: "hangup" });
@@ -244,7 +491,7 @@ class Channel {
   }
   sig(m) { if (this.call) this.forgot || sendSignal({ ...m, call: this.call }); else this.early.push(m); }
   lost() { this.end(LOST[this.phase]); }
-  forget() { calls.delete(this.call); this.forgot = true; } // the rendezvous no longer knows the call
+  forget() { calls.delete(this.call); this.forgot = true; }
   lineDropped() { this.forget(); if (!this.dcOpen) this.end("signaling"); }
   async signaled(m) {
     if (m.type === "answer" && !this.pc.remoteDescription) {
@@ -255,49 +502,47 @@ class Channel {
       if (this.pc.remoteDescription) this.pc.addIceCandidate(m.candidate).catch(() => {}); else this.ice.push(m.candidate);
     } else if (m.type === "bye") {
       this.forget();
-      if (this.dcOpen && !ENDS.has(m.reason)) return; // peer-gone, expired: the rendezvous' bookkeeping, not the channel's end
+      if (this.dcOpen && !ENDS.has(m.reason)) return;
       const code = ["removed", "too-many-calls"].includes(m.reason) ? m.reason : this.dcOpen ? "dropped"
         : m.reason === "peer-gone" ? "owner-gone" : m.reason === "hangup" ? "owner-refused" : LOST[this.phase];
-      setTimeout(() => this.later(() => this.end(code)), 1000); // the owner's own reason may still be on its way
+      setTimeout(() => this.later(() => this.end(code)), 1000);
     } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
   }
   send(f) { if (this.dc && this.dc.readyState === "open") this.dc.send(typeof f === "string" ? f : JSON.stringify(f)); }
-  hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 1, nonce: this.nonce }); } }
+  hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 2, nonce: this.nonce }); } }
   async frame(data) {
     if (this.over) return;
     let f = null;
     if (typeof data === "string" && enc.encode(data).length <= MAX_FRAME) try { f = JSON.parse(data); } catch {}
     if (!f || typeof f !== "object" || Array.isArray(f) || !KNOWN.has(f.t)) return this.end("bad-frame", true);
-    const { owner, project } = this.board, user = session.user;
+    const { ownerID, projectID } = this.board;
     if (f.t === "hello") {
       if (this.ownerNonce) return this.end("bad-frame", true);
-      if (f.v !== 1) return this.end("version", true);
+      if (f.v !== 2) return this.end("version", true);
       if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
       this.ownerNonce = f.nonce;
       this.hello();
       const own = sdpFingerprint(this.pc.currentLocalDescription?.sdp), peer = sdpFingerprint(this.pc.currentRemoteDescription?.sdp);
       if (!own || !peer) return this.end("owner-key");
       this.fps = [own, peer];
-      this.send({ t: "bind", user, alg: device.alg, key: device.key, label: device.label,
-        sig: await sign(device, bindMessage("guest", owner, user, project, own, peer, f.nonce)) });
-    } else if (f.t === "bind") { // the owner's key must be the one we pinned, signing over our fingerprints and nonce
+      this.send({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
+        sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, own, peer, f.nonce)) });
+    } else if (f.t === "bind") {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
-      const pin = await dbGet("pins", pinKey(owner));
+      const pin = await dbGet("pins", pinKey(ownerID));
       this.board.seen = f.key;
-      if (!pin || f.key !== pin.key || !await verifyOwner(f.key, f.sig, bindMessage("owner", owner, user, project, this.fps[1], this.fps[0], this.nonce)))
+      if (!pin || f.key !== pin.key || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce)))
         return this.end("owner-key");
       this.bound = true;
-    } else if (!this.bound) { // the owner binds before it checks ours: an error before that isn't its word
+    } else if (!this.bound) {
       if (f.t !== "error") return this.end("bad-frame", true);
       return this.end(f.code === "version" ? "version" : "unproven");
-    }
-    else if (f.t === "pending" || f.t === "ready") {
+    } else if (f.t === "pending" || f.t === "ready") {
       this.state = f.t; this.phase = "up"; clearTimeout(this.timer); this.settle();
-      this.board.update();
-      this.pump();
+      this.board.update(); this.pump();
     } else if (f.t === "error" && f.id === undefined) this.end(f.code);
     else if (f.t === "res" || f.t === "cont") this.piece(f);
-    else this.deliver(f.id, f); // device-added, or an error answering one id
+    else this.deliver(f.id, f);
   }
   piece(f) {
     let p = this.parts.get(f.id);
@@ -314,24 +559,24 @@ class Channel {
     if (!q) return this.end("bad-frame", true);
     this.wait.delete(id); q.ok(f); this.pump();
   }
-  ask(f, body) { // on a channel already over, refused at once: nothing would ever answer it
+  ask(f, body) {
     if (this.over) return Promise.reject(new Failure(this.code));
     return new Promise((ok, no) => { this.queue.push({ f, body, ok, no }); this.pump(); });
   }
-  pump() { // at most IN_FLIGHT requests out at once; the rest wait here
+  pump() {
     while (this.state && !this.over && this.wait.size < IN_FLIGHT && this.queue.length) {
       const q = this.queue.shift(), id = this.next++;
       this.wait.set(id, q);
       pieces({ ...q.f, id }, q.body).forEach(p => this.send(p));
     }
   }
-  request(method, path, body) { // an error frame answering a request reads as a 502
+  request(method, path, body) {
     return this.ask({ t: "req", method, path }, body).then(f => f.t === "error"
       ? { status: 502, type: "application/json", body: JSON.stringify({ error: String(f.code) }) } : f);
   }
-  async addDevice(d) {
-    const sig = await sign(device, deviceMessage(this.ownerNonce, session.user, d.alg, d.key, d.label));
-    return this.ask({ t: "add-device", alg: d.alg, key: d.key, label: d.label, sig });
+  async addDevice(d, hash) {
+    const sig = await sign(device, deviceMessage(this.ownerNonce, this.board.ownerID, device.id, d.alg, d.key, d.label, hash));
+    return this.ask({ t: "add-device", alg: d.alg, key: d.key, label: d.label, sig, secret: d.secret });
   }
   end(code, tell, rv) {
     if (this.over) return;
@@ -345,31 +590,53 @@ class Channel {
   }
 }
 
+// ---------------------------------------------------------------- frames with a body, split
+function pieces(head, body) {
+  const whole = JSON.stringify(body === undefined ? head : { ...head, body });
+  if (enc.encode(whole).length <= MAX_FRAME) return [whole];
+  const out = [], room = f => MAX_FRAME - enc.encode(JSON.stringify({ ...f, body: "" })).length;
+  let f = { ...head, more: true }, left = room(f), cur = "";
+  for (const ch of body) {
+    const n = ch >= " " && ch < "\x7f" && ch !== '"' && ch !== "\\" ? 1 : enc.encode(JSON.stringify(ch)).length - 2;
+    if (n > left) { out.push(JSON.stringify({ ...f, body: cur })); f = { t: "cont", id: head.id, more: true }; left = room(f); cur = ""; }
+    cur += ch; left -= n;
+  }
+  delete f.more;
+  return [...out, JSON.stringify({ ...f, body: cur })];
+}
+
 // ---------------------------------------------------------------- the page, in plain words
 const $ = s => document.querySelector(s);
 const SVG = "http://www.w3.org/2000/svg";
-function icon(name) { // one of index.html's symbols
+function icon(n) {
   const s = document.createElementNS(SVG, "svg"), u = document.createElementNS(SVG, "use");
   s.setAttribute("class", "ic"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true");
-  u.setAttribute("href", "#i-" + name); s.append(u); return s;
+  u.setAttribute("href", "#i-" + n); s.append(u); return s;
 }
 function h(tag, props, ...kids) {
-  const el = Object.assign(document.createElement(tag), props);
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "className") el.className = v;
+    else if (k === "ariaCurrent") el.setAttribute("aria-current", String(v));
+    else if (k.startsWith("on")) el[k] = v;
+    else if (k.startsWith("data-") || k.startsWith("aria-") || k === "role") el.setAttribute(k, v === true ? "" : String(v));
+    else el[k] = v;
+  }
   el.append(...kids.flat().filter(k => k != null && k !== false));
   return el;
 }
 const SAY = {
   network: "Can't reach the rendezvous. Check your connection and try again.",
-  taken: "That username is taken.", "bad-login": "Wrong username or password.",
-  "bad-username": "A username is 3 to 32 characters: a–z, 0–9, _ and -.", "bad-password": "A password is 10 to 256 characters.",
+  taken: "That key is already registered. Signing in instead…", "bad-id": "The rendezvous didn't take this key.",
   "rate-limited": "Too many tries. Wait a minute, then try again.", busy: "The rendezvous is busy. Try again in a second.",
-  full: "The rendezvous takes no new accounts right now.", unauthorized: "You were signed out. Sign in again.",
+  full: "The rendezvous takes no new accounts right now.", unauthorized: "You were signed out. Make a new code.",
   store: "The rendezvous had a problem. Try again later.", "bad-origin": "The rendezvous doesn't take requests from this page.",
   "owner-offline": "@'s machine is offline. Try again when it's on.", "not-allowed": "You're not (or no longer) invited to this board.",
-  "not-found": "That invite is gone.", "no-owner-key": "@ hasn't set up guest sharing yet.", "too-many-calls": "Too many connections to @'s machine at once.",
+  "not-found": "That invite is gone.", "too-many-calls": "Too many connections to @'s machine at once.",
   removed: "@ removed you from this board.", "device-removed": "@ removed this device.",
   "pending-timeout": "@ didn't confirm the code within 10 minutes. Reconnect to see the same code again.",
-  "unknown-device": "@'s machine doesn't know this browser yet. Add it from one of your devices it knows: under This device → This browser, copy its add-device code there.",
+  "unknown-device": "@'s machine doesn't know this browser yet. Add it from one of your devices it knows: under This device → Add a device, paste its code there.",
   "too-many-devices": "You have the most devices @ allows (8). Ask @ to remove an old one.",
   "wrong-user": "This browser's key belongs to another account on @'s machine.",
   "bad-bind": "@'s machine refused this device's signature.", version: "@'s machine speaks another version of the guest channel.",
@@ -387,26 +654,22 @@ const SAY = {
   "too-many-sockets": "This account has too many loaders open. Close one, then Reconnect.",
   unproven: "The connection ended before @'s machine proved itself. Reconnect; if this keeps happening, someone may be tampering with the connection: tell @.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
+  "key-changed": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
 let current = null, invites = [];
 
 // ---------------------------------------------------------------- one board sets up at a time
-// Several boards setting up at once fill the owner's call limit (four per guest), so they take
-// turns: one connection in set-up at a time. A board whose connection was refused, or ended by
-// itself, goes back in line; each such end backs the line off (2 s, doubling up to a minute),
-// up to TRIES times in a row, then waits for Reconnect. A success lets the next start at once.
-// Never again on its own after anything final: the alarm, removed, a closed board, sign-out.
 const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
   "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store"]);
 const TRIES = 6;
-class Queue { // of boards: b.attempt() resolves with the code its set-up ended on, or null
+class Queue {
   constructor(base = 2000) { Object.assign(this, { base, list: [], busy: null, wait: 0, timer: null }); }
   has(b) { return this.busy === b || this.list.includes(b); }
   drop(b) { this.list = this.list.filter(x => x !== b); }
   clear() { this.list = []; clearTimeout(this.timer); this.timer = null; }
-  add(b, first) { // first: the guest asked for it, so no waiting out the backoff
+  add(b, first) {
     if (this.busy === b) return;
     this.drop(b);
     if (first) { this.list.unshift(b); clearTimeout(this.timer); this.timer = null; } else this.list.push(b);
@@ -429,69 +692,70 @@ class Queue { // of boards: b.attempt() resolves with the code its set-up ended 
 const queue = new Queue();
 
 class Board {
-  constructor(owner, project) {
-    Object.assign(this, { owner, project, key: owner + "/" + project });
+  constructor(invite) {
+    Object.assign(this, { ownerID: invite.owner_id, projectID: invite.project_id, owner: invite.seal.owner_name,
+      project: invite.seal.project_name, via: invite.seal.via, shared: invite.shared, vouchFrom: invite.seal.vouch_from || "", twice: invite.twice });
+    this.key = this.ownerID + "/" + this.projectID;
     this.status = h("p", { className: "status" });
     this.box = h("div", { className: "codebox" });
     this.el = h("section", { className: "board", hidden: true }, this.status, this.box);
     $("#boards").append(this.el);
     boards.set(this.key, this); saveOpen();
   }
-  reconnect(first) { // into the line; the guest's own click goes first and starts counting again
+  reconnect(first) {
     if (first) this.tries = 0;
     if (!this.html && !queue.has(this)) { this.box.replaceChildren(); this.status.textContent = `Waiting to connect to ${this.owner}'s machine…`; }
     queue.add(this, first); renderBoards();
   }
-  async attempt() { // one connection set-up, the queue's turn
+  async attempt() {
     if (this.closed) return null;
     if (!this.html) { this.box.replaceChildren(); this.el.classList.remove("alarm"); this.status.textContent = `Connecting to ${this.owner}'s machine…`; }
     renderBoards();
-    this.pin = await dbGet("pins", pinKey(this.owner));
-    if (!this.pin) {
-      try { await pinOwner(this.owner, (await rv("GET", `/v1/owners/${this.owner}/key`)).owner_key); } catch (e) { this.gone(e.code, e.rv); return e.code; }
-      this.pin = await dbGet("pins", pinKey(this.owner));
-    }
+    this.pin = await dbGet("pins", pinKey(this.ownerID));
+    if (!this.pin) { this.gone("owner-key"); return "owner-key"; }
     const ch = this.ch = new Channel(this);
     ch.open().catch(e => ch.end(e.code || "network", false, e.rv));
     await ch.settled;
     return ch.over ? ch.code : null;
   }
-  async update() { // pending or ready: the code until the guest has tapped, then the board
+  async update() {
     const ch = this.ch;
     renderBoards();
-    if (ch.state === "ready" && this.pin.matched) return this.load();
+    if (ch.state === "ready") {
+      if (!this.pin.matched) { this.pin.matched = true; await dbPut("pins", pinKey(this.ownerID), this.pin); }
+      retryVouches(this);
+      return this.load();
+    }
+    if (ch.state === "pending") {
+      this.frameDrop(); this.html = null;
+      const code = await safetyCode(this.pin.key, device.alg, device.key);
+      this.status.textContent = "";
+      this.box.replaceChildren(
+        h("h3", {}, `Compare this code with ${this.owner}`),
+        h("p", { className: "code" }, group(code, 4)),
+        h("p", { className: "small hint" }, `${this.owner} sees the same code on their machine. Waiting for them to tap Codes match…`),
+        h("p", { className: "hint" }, `If they don't match, close this board and tell ${this.owner}.`));
+      return;
+    }
     this.frameDrop(); this.html = null;
-    this.status.textContent = ch.state === "pending" && this.pin.matched ? `Waiting for ${this.owner} to confirm the code on their machine.` : "";
-    if (this.pin.matched) return;
-    const code = await safetyCode(this.pin.key, device.alg, device.key), fp = await ownerFingerprint(this.pin.key);
-    this.box.replaceChildren(
-      h("h3", {}, `Compare this code with ${this.owner}`),
-      h("p", { className: "code" }, group(code, 4)),
-      h("p", {}, `${this.owner} sees a code on their machine when this device is new. Compare the two in person or by phone, not by a message the rendezvous could carry. If ${this.owner} already knows another of your devices, compare this owner key fingerprint with the one under Owners pinned on that device instead:`),
-      h("p", { className: "fp" }, fp),
-      h("button", { className: "primary", onclick: () => this.matched() }, "Codes match"),
-      kept ? null : h("p", { className: "hint" }, "This browser may not keep its storage: if it forgets this device, you compare the code again."),
-      h("p", { className: "hint" }, "If they don't match, don't tap: close this board and tell " + this.owner + "."));
+    this.status.textContent = "";
   }
   async matched() {
-    this.pin.matched = true; await dbPut("pins", pinKey(this.owner), this.pin);
+    this.pin.matched = true; await dbPut("pins", pinKey(this.ownerID), this.pin);
     this.box.replaceChildren(); this.update();
   }
-  // The board's page, once per channel. 30 s: the page is about 170 KB, which a slow phone on a
-  // bad link (or the relay) still sends in well under that; past it, something is wrong, not slow.
   async load(wait = 30000) {
-    if (this.html) { this.status.textContent = ""; return renderBoards(); } // reconnected: the frame kept its place
+    if (this.html) { this.status.textContent = ""; return renderBoards(); }
     this.status.textContent = "Loading the board…";
     const ch = this.ch;
     let timer;
     const late = new Promise((_, no) => timer = setTimeout(() => no(new Failure("no-page")), wait));
-    // any failure ends the channel, and its end says so (gone): never a blank board or a lasting "Loading"
     const r = await Promise.race([ch.request("GET", "/"), late]).catch(e => { ch.end(e.code || "no-page"); return null; }).finally(() => clearTimeout(timer));
     if (!r || ch.over) return;
     if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return ch.end("internal");
     this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
   }
-  frame() { // the owner's page: an opaque origin with its own policy (frame.html), talking only through its port
+  frame() {
     this.frameDrop();
     this.boots = (this.boots || 0) + 1;
     if (this.boots > 20) return this.ch.end("internal");
@@ -503,18 +767,14 @@ class Board {
   }
   frameDrop() { if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
   booted(e) {
-    if (this.port) return this.frame(); // the page reloaded or navigated itself: a fresh frame, same channel
+    if (this.port) return this.frame();
     const mc = new MessageChannel();
     this.port = mc.port1;
     this.port.onmessage = m => this.fromPage(m.data);
-    e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: session.user, html: this.html }, "*", [mc.port2]);
+    e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: name, html: this.html }, "*", [mc.port2]);
   }
-  // The page says it draws its own top band, with room at its left for the loader's round
-  // opener: the board then gets the whole window. It is told the look and whether the rail is
-  // open (it needs no room for the opener then), now and on every change. Only the look of
-  // things: a page that never says so (an older dashboard) gets the loader's band instead.
   tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
-  fromPage(d) { // over whichever channel is up now: a reconnected board keeps its frame and port
+  fromPage(d) {
     const port = this.port, ch = this.ch;
     if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); return this.tell(); }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
@@ -524,24 +784,24 @@ class Board {
     if (!ch || ch.over || ch.state !== "ready") return port.postMessage({ v: 1, t: "gone", id: d.id, code: (ch && ch.code) || "reconnecting" });
     ch.request(d.method, d.path, d.body).then(reply, e => port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
-  gone(code, rv) { // the channel ended: quietly back in line if it may, else said in plain words
+  gone(code, rv) {
     this.boots = 0; this.code = code; this.rv = rv && code !== "network";
     if (this.closed) return this.frameDrop();
     const again = AGAIN.has(code);
-    if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`; // one quiet line over the board
-    else if (!again || queue.busy !== this) this.say(); // a set-up that may go again: the line says what next
-    if (again && !queue.has(this)) queue.add(this); // a channel that ended by itself; one in set-up is the line's to retry
+    if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`;
+    else if (!again || queue.busy !== this) this.say();
+    if (again && !queue.has(this)) queue.add(this);
     renderBoards();
   }
-  retrying(ms) { // a quiet line while the line tries again; the plain error, with Reconnect, once it gives up
-    const s = Math.round(ms / 1000), full = ["too-many-calls", "owner-refused"].includes(this.code); // its calls from before still count, about 30 s
+  retrying(ms) {
+    const s = Math.round(ms / 1000), full = ["too-many-calls", "owner-refused"].includes(this.code);
     if (!this.html) { this.frameDrop(); this.box.replaceChildren(); this.el.classList.remove("alarm"); }
     this.status.textContent = full ? `Waiting for ${this.owner}'s machine to free a slot… (trying again in ${s} s)` : `${say(this.code, this.owner)} Trying again in ${s} s.`;
     renderBoards();
   }
   stuck() { this.say(); renderBoards(); }
   say() {
-    const code = this.code, alarm = code === "owner-key";
+    const code = this.code, alarm = code === "owner-key" || code === "key-changed";
     this.frameDrop(); this.html = null;
     this.status.textContent = "";
     this.el.classList.toggle("alarm", alarm);
@@ -549,7 +809,7 @@ class Board {
       this.rv ? h("p", { className: "hint" }, "The rendezvous refused the connection: ", h("code", {}, code), ".") : null,
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
       h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
-    if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => this.box.querySelector("#pinned-fp").textContent = f); ownerFingerprint(this.seen).then(f => this.box.querySelector("#seen-fp").textContent = f).catch(() => {}); }
+    if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
   }
   close() {
     this.closed = true; queue.drop(this);
@@ -557,12 +817,12 @@ class Board {
     this.frameDrop(); this.el.remove(); boards.delete(this.key); saveOpen();
     if (current === this) show([...boards.values()][0] || null); else renderBoards();
   }
-  get word() { // its state, in a word, for the list
+  get word() {
     const ch = this.ch, up = ch && !ch.over;
     if (this.html) return up && ch.state === "ready" ? ["on", "open"] : ["", "reconnecting"];
     if (up) return ch.state ? ["you", this.pin && this.pin.matched ? "waiting on " + this.owner : "compare the code"] : ["", "connecting"];
     if (queue.has(this)) return ["", "waiting"];
-    return this.code ? ["bad", this.code === "owner-key" ? "stop" : "not connected"] : ["", ""];
+    return this.code ? ["bad", this.code === "owner-key" || this.code === "key-changed" ? "stop" : "not connected"] : ["", ""];
   }
 }
 function show(b) {
@@ -573,18 +833,16 @@ function show(b) {
   root.classList.toggle("board-open", !!b); root.classList.toggle("band", !!(b && b.band));
   renderBoards();
 }
-function openBoard(owner, project, look = true) {
-  const b = boards.get(owner + "/" + project) || new Board(owner, project);
+function openBoard(invite, look = true) {
+  const b = boards.get(invite.owner_id + "/" + invite.project_id) || new Board(invite);
   if (look) show(b);
   if (!b.ch || b.ch.over) b.reconnect(look);
   return b;
 }
-const saveOpen = () => session && dbPut("kv", "open:" + session.user, [...boards.values()].map(b => [b.owner, b.project]));
-addEventListener("message", e => { // only a board's own frame can boot, and only by its first message
+const saveOpen = () => session && dbPut("kv", "open", [...boards.values()].map(b => [b.ownerID, b.projectID, b.owner, b.project, b.via, b.vouchFrom]));
+addEventListener("message", e => {
   for (const b of boards.values()) if (b.iframe && e.source === b.iframe.contentWindow && e.data && e.data.t === "boot") return b.booted(e);
 });
-// Back from the background (a phone suspends the page), or online again: a channel that died
-// meanwhile reconnects, through the line like every other.
 function checkBoards() {
   if (!session) return;
   if (!wsReady) signal().catch(() => {});
@@ -598,64 +856,180 @@ document.addEventListener("visibilitychange", () => document.visibilityState ===
 addEventListener("pageshow", e => e.persisted && checkBoards());
 addEventListener("online", checkBoards);
 
-async function pinOwner(owner, key) { // the first key we hear for an owner is pinned; a different one never replaces it
-  const old = await dbGet("pins", pinKey(owner));
-  if (!old) return dbPut("pins", pinKey(owner), { owner, user: session.user, key, matched: false, at: new Date().toISOString() });
-  if (old.key !== key) note(`The rendezvous handed out a different key for ${owner} than the one this device pinned. The pinned key stays; if ${owner} really changed it, see About.`, true);
+async function pinOwner(seal) {
+  const old = await dbGet("pins", pinKey(seal.owner_id));
+  if (!old) return dbPut("pins", pinKey(seal.owner_id), { ownerID: seal.owner_id, ownerName: seal.owner_name, key: seal.owner_key, matched: true, at: new Date().toISOString() });
+  if (old.key !== seal.owner_key) { note(`The rendezvous handed out a different key for ${old.ownerName} than the one this device pinned. The pinned key stays; if ${old.ownerName} really changed it, see About.`, true); return old; }
+  if (!old.matched || old.ownerName !== seal.owner_name) { old.matched = true; old.ownerName = seal.owner_name; await dbPut("pins", pinKey(seal.owner_id), old); }
+  return old;
 }
 function note(text, loud) { $("#note").textContent = text; $("#note").className = loud ? "loud" : "error"; $("#note").hidden = !text; }
 const lineUp = up => document.querySelectorAll(".line").forEach(e => e.hidden = up);
 
-// ---------------------------------------------------------------- your boards and invites (the pane)
+// ---------------------------------------------------------------- invites and the code
 let invSeq = 0;
-async function showInvites() { // the newest answer wins: a push and a reconnect may ask at once
-  const n = ++invSeq;
-  let j; try { j = await rv("GET", "/v1/invites"); } catch (e) { return note(say(e.code)); }
-  if (n !== invSeq || !session) return;
-  invites = j.received; renderBoards();
+function codeCard() {
+  const card = h("section", { className: "card invite" });
+  card.append(
+    h("h2", {}, "Your invite code"),
+    h("p", { className: "small fresh", hidden: true, "data-code-fresh": "" }, freshLine),
+    h("p", { className: "hint" }, "Send this code to the person who wants to share a board with you, by text or email. It works once: when their board arrives, a new code shows here."),
+    h("div", { className: "codetext", "data-code-text": "" }, ""),
+    h("div", { className: "acts" }, h("button", { className: "pill primary", "data-code-copy": "" }, "Copy"),
+      navigator.share ? h("button", { className: "pill", "data-code-send": "" }, "Send…") : null),
+    h("div", { className: "codebreak" }),
+    h("p", { className: "small" }, h("b", {}, "Or, if you're with them, let their phone scan this."), " ", h("span", { className: "hint" }, "Safest: nothing is sent.")),
+    h("div", { className: "qr", "data-code-qr": "" }),
+    h("p", { className: "small hint", "data-safari": "", hidden: true }, ""));
+  return card;
 }
-function renderBoards() { // every board you're a guest of, the open ones, then the invites waiting
-  if (!session) return;
-  const act = (label, f, primary) => h("button", { className: primary ? "primary" : "", onclick: () => f().catch(e => note(say(e.code, ""))) }, label);
-  const rows = new Map();
-  for (const i of invites) if (i.state !== "pending") rows.set(i.owner + "/" + i.project, i);
-  for (const b of boards.values()) if (!rows.has(b.key)) rows.set(b.key, { owner: b.owner, project: b.project, local: true });
-  const pend = invites.filter(i => i.state === "pending");
-  const line = (i, b) => { const [cls, word] = b ? b.word : ["", ""]; return h("span", { className: "bline" }, h("span", { className: "bowner" }, i.owner + "'s"), word ? h("span", { className: "chip " + cls }, word) : null); };
-  const pick = i => () => { openBoard(i.owner, i.project); if (isPhone()) closePane(); };
-  $("#blist").replaceChildren(...[...rows.values()].map(i => {
-    const b = boards.get(i.owner + "/" + i.project), cur = !!b && b === current;
-    return h("li", { className: cur ? "current" : "" },
-      h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i) }, icon("board"), h("span", { className: "bname" }, i.project), line(i, b)));
-  }), ...(rows.size || pend.length ? [] : [h("li", { className: "hint" }, "No boards yet. An owner invites you by your username: ", h("b", {}, session.user), ".")]));
-  // no board open, on a phone: the same rows as a list of their own
-  $("#elist").replaceChildren(...[...rows.values()].map(i => h("li", {}, h("button", { className: "brow", onclick: pick(i) },
-    h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i, boards.get(i.owner + "/" + i.project)), icon("chev")))),
-    ...(rows.size ? [] : [h("li", { className: "hint" }, pend.length ? "An invite waits for you in ☰." : "No boards yet. An owner invites you by your username: ", pend.length ? null : h("b", {}, session.user))]));
-  $("#eline").textContent = `Signed in as ${session.user} · Sign out is in ☰`;
-  // this board: close it here, or leave it for good (an invite you accepted)
-  const cur = current, inv = cur && rows.get(cur.key);
-  $("#thisboard").hidden = !cur; $("#leaveIt").hidden = !inv || !!inv.local;
-  $("#invites-h").hidden = !pend.length;
-  $("#invites").replaceChildren(...pend.map(i => h("li", {},
-    h("span", {}, h("b", {}, i.owner), " invites you to ", h("b", {}, i.project)),
-    h("div", { className: "bacts" },
-      act("Accept", async () => { const r = await rv("POST", "/v1/invites/accept", { owner: i.owner, project: i.project }); await pinOwner(i.owner, r.owner_key); showInvites(); openBoard(i.owner, i.project); if (isPhone()) closePane(); }, true),
-      act("Decline", async () => { await rv("POST", "/v1/invites/remove", { owner: i.owner, project: i.project, guest: session.user }); boards.get(i.owner + "/" + i.project)?.close(); showInvites(); })))));
+async function renderCode() {
+  await ensureCode();
+  const code = await encodeCode(session.id, unb64(activeCode.secret), name);
+  for (const e of document.querySelectorAll("[data-code-text]")) e.textContent = code;
+  for (const e of document.querySelectorAll("[data-code-fresh]")) { e.textContent = freshLine; e.hidden = !freshLine; }
+  for (const e of document.querySelectorAll("[data-code-qr]")) { try { e.innerHTML = qrSvg(code); } catch { e.textContent = "QR too long"; } }
+  const safari = SAFARI && !kept;
+  for (const e of document.querySelectorAll("[data-safari]")) { e.textContent = safari ? SAFARI_HINT : ""; e.hidden = !safari; }
+  $("#my-code").value = code;
+}
+async function copyCode() {
+  const code = $("#my-code").value;
+  try { await navigator.clipboard.writeText(code); note("Copied. This code is marked as shared: compare the 12 digits before accepting a board."); } catch { note("Copy it by hand from the code above."); }
+  activeCode.shared = true; await dbPut("kv", "activeCode", activeCode);
+}
+async function shareCode() {
+  const code = $("#my-code").value;
+  try { await navigator.share({ title: "My Bashboard code", text: code }); } catch { return; }
+  activeCode.shared = true; await dbPut("kv", "activeCode", activeCode);
+  note("Sent. This code is marked as shared: compare the 12 digits before accepting a board.");
 }
 
-// ---------------------------------------------------------------- the pane: a rail on a laptop, a drawer on a phone
-// Like the dashboard's own: on a laptop a rail beside the board, folded to its ☰ or open as
-// this browser left it; on a phone a drawer over the board, closed by ✕, a tap on the strip of
-// board beside it, Esc, back or a swipe to the left.
+async function showInvites() {
+  if (!session) return;
+  const n = ++invSeq;
+  let j; try { j = await rv("GET", "/v2/invites"); } catch (e) { return note(say(e.code)); }
+  if (n !== invSeq || !session) return;
+  await ensureCode();
+  const pins = (await dbAll("pins")).filter(p => p.ownerID);
+  const out = [];
+  for (const inv of j.received || []) {
+    if (inv.state !== "pending") continue;
+    let hit = null;
+    const s = await openInvite(unb64(activeCode.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+    if (s) hit = { seal: s, secret: activeCode.secret, active: true, shared: activeCode.shared, spent: null };
+    if (!hit) for (const sp of spentCodes) {
+      const o = await openInvite(unb64(sp.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+      if (o) { hit = { seal: o, secret: sp.secret, active: false, shared: sp.shared, spent: sp }; break; }
+    }
+    if (!hit) continue; // fail closed: no board, no pin, no spend
+    if (hit.spent && hit.spent.accepted.some(([o, p]) => o === inv.owner_id && p === inv.project_id)) continue; // exact replay
+    const sameName = pins.find(p => p.ownerID !== inv.owner_id && p.ownerName && p.ownerName.toLowerCase() === hit.seal.owner_name.toLowerCase());
+    let twice = !!(hit.spent && hit.spent.twice);
+    let requiresCompare = needsCompare({ via: hit.seal.via, shared: hit.shared, twice, sameName: !!sameName });
+    out.push({ invite: inv, seal: hit.seal, secret: hit.secret, active: hit.active, shared: hit.shared, spent: hit.spent,
+      twice, requiresCompare, sameName: !!sameName });
+  }
+  // A code is spent when its first board arrives; two different boards on one code are flagged.
+  const activeOnes = out.filter(x => x.active);
+  const groups = new Map();
+  for (const x of activeOnes) { const k = x.invite.owner_id + "/" + x.invite.project_id; groups.set(k, (groups.get(k) || []).concat(x)); }
+  if (groups.size) {
+    const first = [...groups.values()][0][0];
+    const allVouch = activeOnes.every(x => x.seal.via === "vouch");
+    if (!allVouch && groups.size > 1) {
+      for (const x of activeOnes) x.twice = x.requiresCompare = true;
+      for (const x of activeOnes) await sendSpent(x);
+      await markTwice(activeCode.secret);
+    }
+    await rotateCode(first.seal.owner_name, first.invite.owner_id, first.invite.project_id, first.seal.via === "vouch");
+    for (const x of out) if (x.active) { x.active = false; x.spent = spentCodes[0]; }
+  }
+  for (const x of out) if (x.spent && x.spent.twice) x.twice = x.requiresCompare = true;
+  for (const x of out) {
+    if (!x.spent || x.active) continue;
+    const exactReplay = x.spent.accepted.some(([o, p]) => o === x.invite.owner_id && p === x.invite.project_id);
+    const first = x.spent.firstOwnerID === x.invite.owner_id && x.spent.firstProjectID === x.invite.project_id;
+    const decision = spentDecision({ vouch: x.spent.vouch, shared: x.shared, via: x.seal.via, exactReplay, first, twice: x.spent.twice });
+    if (decision === "ignore" || decision === "vouch" || decision === "first") continue;
+    if (decision === "flag") { x.twice = x.requiresCompare = true; continue; }
+    await sendSpent(x); await markTwice(x.secret);
+    x.twice = x.requiresCompare = true;
+  }
+  for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
+  invites = out;
+  renderBoards();
+}
+async function sendSpent(x) {
+  try {
+    const hash = await codeHash(unb64(x.secret));
+    const sig = await sign(device, spentMessage(x.invite.owner_id, session.id, x.invite.project_id, hash));
+    await rv("POST", "/v2/invites/spent", { owner_id: x.invite.owner_id, project_id: x.invite.project_id, guest_id: session.id, code_hash: hash, sig });
+  } catch {}
+}
+async function acceptInvite(x) {
+  try {
+    const old = await dbGet("pins", pinKey(x.invite.owner_id));
+    if (old && old.key !== x.seal.owner_key) { note(say("key-changed", old.ownerName || x.seal.owner_name), true); return; }
+    await rv("POST", "/v2/invites/accept", { owner_id: x.invite.owner_id, project_id: x.invite.project_id });
+    await pinOwner(x.seal);
+    await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    invites = invites.filter(i => i !== x);
+    openBoard({ owner_id: x.invite.owner_id, project_id: x.invite.project_id, seal: x.seal, shared: x.shared, twice: x.twice });
+    if (isPhone()) closePane();
+    showInvites();
+  } catch (e) { note(say(e.code, x.seal.owner_name)); }
+}
+async function declineInvite(x) {
+  try { await rv("POST", "/v2/invites/remove", { owner_id: x.invite.owner_id, project_id: x.invite.project_id, guest_id: session.id }); } catch (e) { return note(say(e.code, "")); }
+  invites = invites.filter(i => i !== x); renderBoards(); showInvites();
+}
+
+function inviteCard(x) {
+  return h("div", { className: "inv" + (x.twice ? " flag" : "") },
+    h("div", { className: "bname" }, x.seal.project_name),
+    h("div", { className: "bline" }, x.seal.owner_name + " · wants to share this board with you"),
+    x.twice ? h("div", { className: "flagline" }, "Two boards came for one code") : null,
+    x.sameName ? h("div", { className: "flagline" }, `Different key than the ${x.seal.owner_name} you already have — compare the 12 digits before accepting`) : null,
+    x.seal.via === "vouch" && x.seal.vouch_from ? h("div", { className: "chip on" }, `added by your ${x.seal.vouch_from}`) : null,
+    x.seal.via === "vouch" && x.shared ? h("p", { className: "small hint" }, `This says your ${x.seal.vouch_from || "other device"} added this board — only accept if you pasted this code into your own device; otherwise someone read your code.`) : null,
+    x.requiresCompare ? h("div", { className: "cmp" }, h("p", { className: "small hint" }, `Compare this code with ${x.seal.owner_name} before accepting:`), h("div", { className: "code" }, x.code || "")) : null,
+    h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => acceptInvite(x) }, "Accept"), h("button", { onclick: () => declineInvite(x) }, "Decline")));
+}
+function renderBoards() {
+  if (!session) return;
+  const rows = new Map();
+  for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, local: true });
+  for (const x of invites) rows.set(x.invite.owner_id + "/" + x.invite.project_id, { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name, project: x.seal.project_name });
+  const line = (o, p, b) => { const [cls, word] = b ? b.word : ["", ""]; return h("span", { className: "bline" }, h("span", { className: "bowner" }, o + "'s"), b && b.vouchFrom ? h("span", { className: "chip on" }, `added by your ${b.vouchFrom}`) : null, word ? h("span", { className: "chip " + cls }, word) : null); };
+  const pick = (o, p) => () => { const x = invites.find(i => i.invite.owner_id === o && i.invite.project_id === p); if (x) return; const b = boards.get(o + "/" + p); if (b) { show(b); if (isPhone()) closePane(); } };
+  $("#blist").replaceChildren(...[...rows.values()].map(i => {
+    const b = boards.get(i.ownerID + "/" + i.projectID), cur = !!b && b === current;
+    return h("li", { className: cur ? "current" : "" }, h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i.ownerID, i.projectID) },
+      icon("board"), h("span", { className: "bname" }, i.project), line(i.owner, i.project, b)));
+  }), ...(rows.size || invites.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
+  $("#elist").replaceChildren(...[...rows.values()].map(i => h("li", {}, h("button", { className: "brow", onclick: pick(i.ownerID, i.projectID) },
+    h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i.owner, i.project, boards.get(i.ownerID + "/" + i.projectID)), icon("chev")))),
+    ...invites.map(x => h("li", {}, inviteCard(x))),
+    ...(rows.size || invites.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
+  $("#eline").textContent = `Signed in as ${name} · Sign out is in ☰`;
+  const cur = current;
+  $("#thisboard").hidden = !cur;
+  $("#leaveIt").hidden = !cur;
+  $("#invites-h").hidden = !invites.length;
+  $("#invites").replaceChildren(...invites.map(inviteCard));
+  $("#homeCode").replaceChildren(codeCard());
+  const dlg = $("#codeDialogCard"); if (dlg) dlg.replaceChildren(codeCard());
+  renderCode().catch(() => {});
+}
+
+// ---------------------------------------------------------------- the pane
 const root = document.documentElement, PHONE = matchMedia("(max-width: 799px)");
 const isPhone = () => PHONE.matches;
 const paneOpen = () => isPhone() ? root.classList.contains("drawer") : !root.classList.contains("fold");
 function setPane(open) {
-  if (isPhone()) {
-    root.classList.toggle("drawer", open);
-    if (open && !(history.state && history.state.pane)) history.pushState({ pane: true }, ""); // back closes it
-  } else { root.classList.toggle("fold", !open); try { localStorage.setItem("loader-pane", open ? "1" : "0"); } catch {} }
+  if (isPhone()) { root.classList.toggle("drawer", open); if (open && !(history.state && history.state.pane)) history.pushState({ pane: true }, ""); }
+  else { root.classList.toggle("fold", !open); try { localStorage.setItem("loader-pane", open ? "1" : "0"); } catch {} }
   paneShown();
 }
 function closePane() {
@@ -669,8 +1043,6 @@ function paneShown() {
   for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(open);
   for (const b of boards.values()) b.tell();
 }
-// The look: Light, Dark, or Auto (as the device is set), remembered in this browser; the boards
-// are told it (their frames keep no storage of their own).
 const LOOKS = ["light", "dark", "auto"];
 function lookNow() { try { const v = localStorage.getItem("loader-look"); return LOOKS.includes(v) ? v : "auto"; } catch { return "auto"; } }
 function applyLook(v) {
@@ -680,98 +1052,165 @@ function applyLook(v) {
 }
 
 // ---------------------------------------------------------------- account, device, about
-async function storageKept(ask) { // whether this browser promised to keep this page's storage; asked for at sign-in
-  try { return (ask && await navigator.storage.persist()) || await navigator.storage.persisted(); } catch { return false; }
-}
+async function storageKept(ask) { try { return (ask && await navigator.storage.persist()) || await navigator.storage.persisted(); } catch { return false; } }
 const FORGETS = "This browser may forget this device when the page closes (a private window, or storage it clears): a vouch or a code match done here could be lost.";
-async function signIn(how) {
-  const user = $("#user").value.trim().toLowerCase(), password = $("#password").value;
-  storageKept(true); // while the click still counts as the guest's
+async function makeAccount() {
+  const typed = $("#name").value.trim();
+  if (!typed) { $("#signin-error").textContent = "Pick a name first: it goes in your code."; return; }
+  let nb; try { nb = truncateName(typed); } catch { $("#signin-error").textContent = "That name has characters a code can't carry."; return; }
+  name = typed.slice(0, 40);
+  await storageKept(true);
   try {
-    const r = await rv("POST", how === "signup" ? "/v1/signup" : "/v1/login", { username: user, password });
-    session = { user: r.username, token: r.token };
+    await loadDevice();
+    const ch = await rv("POST", "/v2/auth/challenge", { id: device.id });
+    const challenge = ch.challenge;
+    let sig = await sign(device, join("dash-register-v2", device.id, challenge));
+    let r;
+    try { r = await rv("POST", "/v2/accounts", { id: device.id, alg: device.alg, key: device.key, challenge, sig }); }
+    catch (e) {
+      if (e.code !== "taken") throw e;
+      const ch2 = await rv("POST", "/v2/auth/challenge", { id: device.id });
+      sig = await sign(device, join("dash-signin-v2", device.id, ch2.challenge));
+      r = await rv("POST", "/v2/auth", { id: device.id, alg: device.alg, key: device.key, challenge: ch2.challenge, sig });
+    }
+    session = { id: r.id, token: r.token, expires: r.expires };
     await dbPut("kv", "session", session);
-    $("#password").value = "";
+    await dbPut("kv", "name", name);
+    await ensureCode();
+    $("#name").value = "";
     await home();
   } catch (e) { $("#signin-error").textContent = say(e.code); }
 }
 async function signOut() {
-  try { await rv("POST", "/v1/logout"); } catch {}
+  try { await rv("POST", "/v2/logout"); } catch {}
   signedOut();
 }
 function signedOut() {
-  if (!session) return;
+  if (!session) { showWelcome(); return; }
   queue.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
-  boards.clear(); session = null; device = null; invites = []; current = null;
+  boards.clear(); session = null; invites = []; current = null;
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
   if (s) s.close();
   dbDel("kv", "session");
   root.classList.remove("in", "drawer", "board-open", "band"); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").textContent = "Bashboard";
+  showWelcome();
 }
 let kept = true;
-async function keptHint() { kept = await storageKept(); $("#keep-code").hidden = kept; $("#keep").textContent = kept ? "This browser has promised to keep this page's storage." : FORGETS; }
+const SAFARI = /^((?!chrome|android|crios|fxios|edg).)*safari/i.test(navigator.userAgent);
+const SAFARI_HINT = "Safari may forget this site, and you with it, if you use Safari for a week or so without opening it. To keep it: Share → Add to Home Screen, and open your boards from there.";
+async function keptHint() {
+  kept = await storageKept();
+  $("#keep-code").hidden = kept;
+  $("#keep").textContent = kept ? "This browser has promised to keep this page's storage." : SAFARI ? SAFARI_HINT : FORGETS;
+  $("#keep-code").textContent = SAFARI ? SAFARI_HINT : "If this browser forgets this device, the vouch for this code is lost with it.";
+}
+async function showWelcome() {
+  $("#account").hidden = false; $("#empty").hidden = true; $("#boards").hidden = true;
+  const pins = await dbAll("pins").catch(() => []);
+  const gone = pins.length > 0 || ((await dbGet("kv", "spentCodes").catch(() => [])) || []).length > 0;
+  $("#gone").hidden = !gone;
+  const saved = await dbGet("kv", "name").catch(() => "");
+  if (saved) $("#name").value = saved;
+}
 async function home() {
   root.classList.add("in"); paneShown();
-  $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = session.user; note("");
-  await loadDevice(session.user);
-  $("#device-id").textContent = device.id; $("#deviceLine").textContent = device.label;
+  $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
+  await loadDevice();
+  $("#device-id").textContent = shortID(device.id); $("#deviceLine").textContent = device.label;
   ownersCount();
   $("#label").value = device.label;
-  $("#my-code").value = await addCode(device.alg, device.key, device.label);
-  keptHint();
+  await ensureCode();
+  $("#empty").hidden = !!current;
+  $("#boards").hidden = false;
+  await renderCode();
+  keptHint().then(() => renderCode()).catch(() => {});
   signal().catch(() => {});
   showInvites();
-  for (const [o, p] of (await dbGet("kv", "open:" + session.user)) || []) openBoard(o, p, false); // one at a time, in the line
+  for (const s of (await dbGet("kv", "open")) || []) {
+    if (!Array.isArray(s) || s.length < 4) continue;
+    const [o, p, on, pn, via, vf] = s;
+    if (boards.has(o + "/" + p)) continue;
+    openBoard({ owner_id: o, project_id: p, shared: true, twice: false,
+      seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } }, false);
+  }
   show(current || [...boards.values()][0] || null);
+  if (!current) { $("#empty").hidden = false; $("#homeCode").replaceChildren(codeCard()); renderCode(); }
 }
 async function saveLabel() {
   const v = $("#label").value.trim();
   if (!validLabel(v)) return $("#label-error").textContent = "A label is 1 to 40 characters.";
   $("#label-error").textContent = "";
-  device.label = v; await dbPut("kv", "device:" + session.user, device); $("#deviceLine").textContent = v;
-  $("#my-code").value = await addCode(device.alg, device.key, v);
+  device.label = v; await dbPut("kv", "device", device); $("#deviceLine").textContent = v;
 }
 async function addDevice() {
-  const out = $("#add-result"), d = await parseAddCode($("#add-code").value);
-  if (!d) return out.textContent = "That isn't an add-device code, or it has a typo. Copy it again from the new device.";
-  const b = [...boards.values()].find(x => x.ch && x.ch.state === "ready" && !x.ch.over);
-  if (!b) return out.textContent = "Open one of your boards first: the new device is added over its connection.";
-  const id = await deviceId(d.alg, d.key);
-  out.replaceChildren(`Add “${d.label}”, device ${id}, to your account on ${b.owner}'s machine? Only for a device of yours that shows this id. `,
-    h("button", { className: "primary", id: "add-yes", onclick: () => addConfirmed(b, d) }, "Yes, add it"));
+  const out = $("#add-result");
+  let d; try { d = await decodeCode($("#add-code").value); } catch { return out.textContent = "That isn't a BB1 code, or it has a typo. Copy it again from the new device."; }
+  let key; try { key = await rv("GET", "/v2/accounts/" + d.guestID + "/key"); } catch (e) { return out.textContent = say(e.code); }
+  if (await accountID(key.alg, key.key) !== d.guestID) return out.textContent = "That key doesn't check out: don't add this device.";
+  const hash = await codeHash(d.secret);
+  const pins = (await dbAll("pins")).filter(p => p.ownerID);
+  if (!pins.length) return out.textContent = "Open one of your boards first: the new device is added over its connection.";
+  out.replaceChildren(`Add “${d.name}”, device ${shortID(d.guestID)}, to every owner's machine you have boards with? Only for a device of yours that shows this code.`);
+  const go = h("button", { className: "primary", onclick: async () => { await addConfirmed(d, key, hash, pins); } }, "Yes, add it");
+  out.append(go);
 }
-async function addConfirmed(b, d) {
-  const out = $("#add-result"), r = await b.ch.addDevice(d).catch(e => ({ t: "error", code: e.code }));
-  const why = { "bad-signature": "the signature didn't check out", "bad-key": "the key isn't valid", "bad-label": "the label isn't valid",
-    known: "that device is known already", "too-many-devices": "you have 8 devices already", pending: "this device isn't confirmed yet" };
-  out.textContent = r.t === "device-added" ? `Added ${r.device}. It can connect now, to every board of ${b.owner}'s you're a guest of.`
-    : `Not added: ${why[r.code] || say(r.code, b.owner)}.`;
-  if (r.t === "device-added") $("#add-code").value = "";
+async function addConfirmed(d, key, hash, pins) {
+  const out = $("#add-result");
+  out.replaceChildren();
+  for (const pin of pins) {
+    const b = [...boards.values()].find(x => x.ownerID === pin.ownerID && x.ch && x.ch.state === "ready" && !x.ch.over);
+    if (!b) {
+      await dbPut("kv", "vouch:" + pin.ownerID, { ownerID: pin.ownerID, alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret), hash });
+      out.append(h("p", {}, `… ${pin.ownerName}'s machine isn't reachable now. This device adds it there the next time you open ${pin.ownerName}'s board.`));
+      continue;
+    }
+    const r = await b.ch.addDevice({ alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret) }, hash).catch(e => ({ t: "error", code: e.code }));
+    out.append(h("p", { className: r.t === "device-added" ? "okline" : "error" }, r.t === "device-added"
+      ? `✓ ${pin.ownerName}'s machine: added.` : `${pin.ownerName}'s machine: ${say(r.code, pin.ownerName)}`));
+  }
+  out.append(h("button", { className: "pill", onclick: () => { $("#add-code").value = ""; } }, "Done"));
+}
+async function retryVouches(b) {
+  const v = await dbGet("kv", "vouch:" + b.ownerID);
+  if (!v || !b.ch || b.ch.state !== "ready" || b.ch.over) return;
+  const r = await b.ch.addDevice({ alg: v.alg, key: v.key, label: v.label, secret: v.secret }, v.hash).catch(e => ({ t: "error", code: e.code }));
+  if (r.t === "device-added") await dbDel("kv", "vouch:" + b.ownerID);
 }
 async function about() {
   const rows = await Promise.all(FILES.map(async f => {
     try { return [f, hex(await sha256(new Uint8Array(await (await fetch(f)).arrayBuffer())))]; } catch { return [f, "can't read"]; }
   }));
   $("#hashes").replaceChildren(...rows.map(([f, x]) => h("tr", {}, h("td", {}, f), h("td", { className: "mono" }, x))));
-  const pins = (await dbAll("pins")).filter(p => p.user === session.user);
+  const pins = (await dbAll("pins")).filter(p => p.ownerID);
   $("#ownersN").textContent = String(pins.length);
   $("#owners").replaceChildren(...(pins.length ? await Promise.all(pins.map(async p => {
-    const typed = h("input", { placeholder: `type ${p.owner} to forget`, autocomplete: "off" });
-    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.owner)); about(); } }, "Forget this key");
-    typed.oninput = () => forget.disabled = typed.value !== p.owner;
-    return h("li", {}, h("b", {}, p.owner), " ", h("span", { className: "fp" }, await ownerFingerprint(p.key)),
+    const typed = h("input", { placeholder: `type ${p.ownerName} to forget`, autocomplete: "off" });
+    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.ownerID)); about(); } }, "Forget this key");
+    typed.oninput = () => forget.disabled = typed.value !== p.ownerName;
+    return h("li", {}, h("b", {}, p.ownerName), " ", h("span", { className: "fp" }, await ownerFingerprint(p.key)),
       p.matched ? " (codes compared)" : " (codes not compared yet)", h("div", { className: "forget" }, typed, forget));
   })) : [h("li", { className: "hint" }, "None yet.")]));
 }
+async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.ownerID).length); }
 
-async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.user === session.user).length); }
+// The board's requests: link/PROTOCOL.md v2, for its own project only.
+function allowed(project, method, path) {
+  if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
+  const p = path === "/" ? [] : path.slice(1).split("/");
+  if (p.some(s => s === "" || s === "." || s === "..")) return false;
+  const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
+  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*");
+  if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat");
+  return method === "DELETE" && is("api", "p", project, "notes", "*");
+}
+
 async function start() {
   if (top !== self) { document.body.textContent = "The loader doesn't run inside another page."; return; }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   $("#version").textContent = VERSION;
-  $("#signin").onsubmit = e => { e.preventDefault(); signIn(e.submitter && e.submitter.value); };
+  $("#make").onclick = makeAccount;
   $("#signout").onclick = signOut;
   try { if (localStorage.getItem("loader-pane") === "0") root.classList.add("fold"); } catch {}
   $("#menu").onclick = () => setPane(!paneOpen());
@@ -780,21 +1219,27 @@ async function start() {
   $("#paneClose").onclick = () => { closePane(); toggler().focus(); };
   $("#shade").onclick = closePane;
   $("#emptyOpen").onclick = () => setPane(true);
+  $("#showCode").onclick = () => { const d = $("#codeDialog"); if (d && d.showModal) d.showModal(); else setPane(true); };
+  $("#codeClose").onclick = () => $("#codeDialog").close();
   applyLook(lookNow());
   $("#look").onclick = e => { const b = e.target.closest("[data-look]"); if (!b) return; try { localStorage.setItem("loader-look", b.dataset.look); } catch {} applyLook(b.dataset.look); };
   $("#closeIt").onclick = () => { if (current) current.close(); };
   $("#leaveIt").onclick = async () => {
     const b = current; if (!b) return;
     if (!confirm(`Leave ${b.owner}'s board ${b.project}? ${b.owner} would have to invite you again.`)) return;
-    try { await rv("POST", "/v1/invites/remove", { owner: b.owner, project: b.project, guest: session.user }); } catch (e) { return note(say(e.code, "")); }
+    try { await rv("POST", "/v2/invites/remove", { owner_id: b.ownerID, project_id: b.projectID, guest_id: session.id }); } catch (e) { return note(say(e.code, "")); }
     b.close(); showInvites();
   };
+  document.addEventListener("click", e => {
+    if (e.target.closest("[data-code-copy]")) { e.preventDefault(); copyCode(); }
+    if (e.target.closest("[data-code-send]")) { e.preventDefault(); shareCode(); }
+  });
   PHONE.onchange = () => { root.classList.remove("drawer"); if (history.state && history.state.pane) history.replaceState(null, ""); paneShown(); };
   addEventListener("popstate", () => isPhone() && root.classList.contains("drawer") && !(history.state && history.state.pane) && setPane(false));
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && paneOpen() && (isPhone() || $("#pane").contains(document.activeElement))) { e.preventDefault(); closePane(); toggler().focus(); }
   });
-  let sw = null; // a swipe to the left closes the drawer
+  let sw = null;
   $("#pane").addEventListener("touchstart", e => { sw = isPhone() && e.touches.length === 1 && !e.target.closest("input, textarea") ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
   $("#pane").addEventListener("touchmove", e => {
     if (!sw) return;
@@ -803,11 +1248,15 @@ async function start() {
   }, { passive: true });
   paneShown();
   $("#label").onchange = saveLabel;
-  $("#copy").onclick = () => navigator.clipboard.writeText($("#my-code").value).then(() => $("#copy").textContent = "Copied", () => $("#my-code").select());
+  $("#copy").onclick = copyCode;
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
   $("#owners-panel").ontoggle = () => $("#owners-panel").open && about();
-  try { session = await dbGet("kv", "session"); } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
-  if (session) home(); else $("#account").hidden = false;
+  try { session = await dbGet("kv", "session"); name = (await dbGet("kv", "name")) || ""; } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
+  if (session) {
+    try { if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) { await loadDevice(); await refreshSession(); } } catch { session = null; }
+  }
+  if (session) home().catch(e => { session = null; showWelcome(); note(say(e.code || "network"), true); });
+  else { $("#account").hidden = false; showWelcome(); }
 }
 if (document.getElementById("app")) start();

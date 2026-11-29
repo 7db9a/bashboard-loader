@@ -8,7 +8,7 @@
 <title>Bashboard loader</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="loader.css" integrity="sha256-p2/Kyu06rCz1L68jlpbSK2/mbdLcqTu5npTlgf1Sc7w=">
+<link rel="stylesheet" href="loader.css" integrity="sha256-V7E8y/XRbrvJxpIuLBy7yP2m09cmNzHvYBLc5ur4ZKw=">
 </head><body>
 <svg class="defs" aria-hidden="true"><defs>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h7"/></symbol>
@@ -36,6 +36,7 @@
     <button type="button" class="prow" id="closeIt"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg><span class="t">Close it</span><span class="v">here only</span></button>
     <button type="button" class="prow" id="leaveIt"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-leave"/></svg><span class="t">Leave it</span><span class="v">for good</span></button></section>
   <section class="group"><h5>This device</h5>
+  <button type="button" class="prow" id="showCode"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-key"/></svg><span class="t">Your invite code</span><span class="v">send it to an owner</span><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chev"/></svg></button>
   <details id="device-panel"><summary class="prow"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-device"/></svg><span class="t">This browser</span><span class="v" id="deviceLine"></span><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chev"/></svg></summary><div class="more">
     <p>Device <span id="device-id" class="mono"></span>. Its key never leaves this browser.</p>
     <p id="keep" class="hint"></p>
@@ -65,18 +66,17 @@
   <p id="note" hidden></p>
   <section id="account" hidden>
     <h1>Bashboard</h1>
-    <p class="lead">Sign in to see the boards you're invited to.</p>
-    <form id="signin">
-      <label>Username <input id="user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
-      <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
-      <p class="btns"><button class="pill primary" value="login">Sign in</button> <button class="pill" value="signup">Make an account</button></p>
-      <p id="signin-error" class="error" role="alert"></p>
-    </form>
-    <p class="hint small">A username is 3 to 32 of a–z, 0–9, _ and -; a password at least 10 characters. Give your username to whoever wants to share a board with you.</p>
+    <p class="lead">Boards people share with you open here. No account, no password: this browser makes its own key.</p>
+    <label>What should people call you? <input id="name" maxlength="24" autocomplete="nickname" spellcheck="false" required></label>
+    <p class="hint small">Only this browser keeps it. It goes in your code, so whoever you send it to sees who it's from. They can change it on their side.</p>
+    <p class="btns"><button type="button" class="pill primary" id="make">Make my code</button></p>
+    <p id="signin-error" class="error" role="alert"></p>
+    <div class="gone" id="gone" hidden><b>Had boards here before?</b> This browser has forgotten you (its storage was cleared, or it dropped a site you hadn't opened for a while). Nothing is lost on the owners' side: make a new code and send it to each of them again.</div>
   </section>
   <section id="empty" hidden><h1>Your boards</h1><p class="greet">Pick one in the pane. Each opens here, and stays open while you look at another.</p>
-    <ul id="elist"></ul><p class="quiet" id="eline"></p><button type="button" class="pill" id="emptyOpen">Your boards</button></section>
+    <ul id="elist"></ul><p class="quiet" id="eline"></p><div id="homeCode"></div><button type="button" class="pill" id="emptyOpen">Your boards</button></section>
   <div id="boards"></div>
 </main>
-<script src="loader.js" integrity="sha256-AooF/hTfdEUFrE16J5NQ5/ayuyVxUPFEopxNsIzXPtI="></script>
+<dialog id="codeDialog"><div class="dialogbar"><h2>Your invite code</h2><button type="button" id="codeClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="codeDialogCard"></div></dialog>
+<script src="loader.js" integrity="sha256-xqd7lRoSLRYfJbuu9nErZeqsS8DImFcqLM8vGnWCGz0="></script>
 </body></html>

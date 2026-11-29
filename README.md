@@ -1,26 +1,27 @@
 # Bashboard loader
 
 The page a guest opens to see a board someone shares with them:
-**https://loader.bashboard.org**. You sign in, see the invites you got, accept one, compare
-a 12-digit safety code with the owner, and then use that owner's board. The board comes
-from the owner's own machine over an encrypted WebRTC connection; this page checks that
-the machine answering is the one you pinned, and runs the board in a sandboxed frame.
+**https://loader.bashboard.org**. You make a code, send it to the person who wants to
+share a board, and accept the board that comes back. The board comes from the owner's own
+machine over an encrypted WebRTC connection; this page checks that the machine answering is
+the one the invite named, and runs the board in a sandboxed frame. There are no usernames
+and no passwords: this browser's key is your account.
 
-Version 1.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.0.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
-| `loader.js` | Everything the loader does (about 800 lines) |
+| `loader.js` | Everything the loader does (about 1,200 lines) |
 | `frame.html` | The frame a board runs in (about 45 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
-| `test/` | A self-test page: the worked example of the protocol, run against `loader.js` |
+| `test/` | A self-test page: the v2 worked examples of the protocol, run against `loader.js` |
 
 ## What you see
 
-Signed out, just the sign-in, calm in the middle. Signed in, the page has the dashboard's
+Signed out, just the welcome: a name, and **Make my code**, calm in the middle. Signed in, the page has the dashboard's
 shape and look (round two: its colours and type, Light, Dark or Auto as the device is set):
 a pane on the left, and the open board filling the rest, with **one top band, the board's**:
 the loader's round opener at its left, the board's name once and whose it is, the board's
@@ -38,9 +39,10 @@ rows under small headings, in order:
 - **This board**, while one is open: **Close it** (here only: ends its connection) and
   **Leave it** (for good: asks the rendezvous to drop you from it; the owner would have to
   invite you again).
-- **This device**: **This browser** (its id, its name, the add-device codes, "Adding a
-  device", and whether this browser has promised to keep the page's storage) and **Owners
-  pinned** (each owner's key fingerprint, and Forget), each opening in place.
+- **This device**: **Your invite code** (the current `BB1` code, its Copy/Send and QR),
+  **This browser** (its id, its name, the add-device code, "Adding a device", and whether
+  this browser has promised to keep the page's storage) and **Owners pinned** (each owner's
+  name and key fingerprint, and Forget), each opening in place.
 - **Settings**: **Look** (Light, Dark, Auto; the boards follow it), **About the loader** (the
   version and the file hashes this browser runs) and **Sign out**, with who is signed in.
 
@@ -49,24 +51,28 @@ loader then keeps its own band above it on a phone, and the opener beside it on 
 
 ## How a guest starts
 
-1. Open https://loader.bashboard.org and make an account: a username and a password.
-2. Tell the owner your username. They invite you to a board from their machine.
-3. The invite shows up under **Your boards**. Tap **Accept**.
-4. The loader shows a 12-digit code; the owner sees one on their machine. Compare them
-   in person or by phone (not by a message, which the rendezvous could carry), and tap
-   **Codes match** if they are the same. The owner confirms on their side.
-5. The board opens. Next time, it opens straight away.
+1. Open https://loader.bashboard.org and pick the name people will see. Tap **Make my code**:
+   this browser makes a key it can never export, and shows a `BB1-…` code.
+2. Send that code to the person who wants to share a board (Copy, Send, or let their phone
+   scan the QR if you are together). The code works once.
+3. Their machine sends back a sealed invite. The board appears under **Your boards**.
+   - If the code was sent (or copied), compare the 12 digits the loader shows with the
+     owner's machine before you tap **Accept**.
+   - If they scanned your QR in person, Accept is enough; the sealed invite and the
+     encrypted connection are the proof.
+4. The board opens. A new code is shown straight away, for the next person. Next time,
+   your boards open without a code.
 
 The loader asks the browser to keep this page's storage (`navigator.storage.persist()`)
-when you sign in. If it hasn't promised to (a private window, or a browser that clears
-storage), This device says so, and so does one short line by the safety code and by the
-add-device code: a code match or a vouch done there could be lost with the device key.
+when you make your code. If it hasn't promised to (a private window, or a browser that
+clears storage), This device says so, and so does one short line by the 12-digit code and
+by the add-device code: a code match or a vouch done there could be lost with the device key.
 
 ## Connections
 
 - **One at a time.** Boards set up their connections one after another (reopening the
   saved boards after a reload, or several reconnecting at once): an owner's machine takes
-  four calls per guest, and a burst would fill them. A refusal backs the line off (2 s,
+  eight calls per guest (sixteen per owner), and a burst would fill them. A refusal backs the line off (2 s,
   doubling, up to a minute) and the board tries again, up to six times, saying so in one
   quiet line ("waiting for the owner's machine to free a slot"); then the plain error and
   **Reconnect**.
@@ -128,15 +134,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `cfd07aecb5b35982d0bbcf2e2136ce9a2523c790ed9243af70093bba86371fcb` |
-| `loader.js` | `028a05fe14df744505ac4d7a279350e7f6b2bb257150f144a29c4db08cd73ed2` |
-| `loader.css` | `a76fcacaed3aac2cf52faf239696d22b6fe66dd2dca93bb99e94e581fd5273bc` |
+| `index.html` | `c23090d7ef956e5049bd3e0a1905f1b88902852d1ad4c024d65988b9f745eaf6` |
+| `loader.js` | `c6a77b951a122d161f25bbaef6712b65eaac4bc0c898572a2ccf2f1a75821b3d` |
+| `loader.css` | `57b13ccbf5d16ebbc9c6922e2c1cbbc8fda6d3d7263731ef6012dce6eaf864ac` |
 | `frame.html` | `b5c047db53c9ae3daa609edb0482d3f2a8581ffd13a36b94168b2caf78249ddd` |
-| `sw.js` | `7299677c6cb5ccda8e42921c86546782c44db3be127e68e4c0234e62d3766e16` |
+| `sw.js` | `4006e1fa201486b8b6f3a9fbed2b95040c1bb888a5b15b0c9939b5ef8383cd9a` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `0915dcb84c69e996ecea67a32c7f313f0abca3ab3f308793fc8b2e40b30d7e0d` |
+| `test/test.js` | `6e7cc8c8f67e40fcc4668eb49851b29a18623655bd7ce2003a11936d798f8c60` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -176,9 +182,10 @@ What the sandbox doesn't stop: a board may open its own WebRTC connection (CSP d
 cover WebRTC) or navigate its own frame elsewhere. A board is its owner's page and data;
 what the sandbox guarantees is that it can't reach yours, or another owner's.
 
-## The loader and the board: protocol v1
+## The loader and the board: the frame protocol (v1)
 
-A board finds `window.DASH_LOADER` when it runs inside the loader:
+A board finds `window.DASH_LOADER` when it runs inside the loader (the frame protocol is
+still v1; the guest channel behind it is v2):
 
 ```js
 DASH_LOADER = { v: 1, owner: "ann", project: "demo", user: "bo",
@@ -219,44 +226,56 @@ The loader sends on only the methods and paths a board needs, for that frame's p
 The guest channel itself (the binding, frames, pieces, adding devices) is specified in
 the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
 
-## Keys, pins and codes
+## Keys, codes and pins
 
-- **Pins.** Per owner, the key the loader first heard (from accepting the invite, or from
-  the rendezvous) is pinned on this device. A different key later, from the rendezvous or
-  from the owner's machine itself, never replaces it on its own.
-- **Codes match.** On each device, the first time it connects to an owner, the loader
-  shows the safety code, computed by the loader itself from the pinned key and this
-  device's key (never taken from the connection), and the owner key's fingerprint. The
-  board loads only once you have tapped **Codes match** and the owner's machine has
-  confirmed this device. A device added by one of yours (below) is confirmed at once by
-  the owner's machine; compare the owner key's fingerprint with the one under **Owners
-  pinned** on your other device before you tap.
+- **Your key is your account.** This browser makes a non-extractable key (Ed25519, or
+  ECDSA P-256 where Ed25519 is missing). Its 32-hex `account_id` is the first 16 bytes of
+  `SHA-256(alg + "\n" + base64(raw public key))`. Nothing leaves this browser but the
+  public key and signatures; there is no username or password.
+- **The code.** A `BB1-…` code holds your account id, a fresh 16-byte secret, and your
+  picked name (at most 24 UTF-8 bytes, cut on a whole character), in Crockford base32 with
+  a checksum. Copy or Send marks it **shared**; a QR scanned in person does not. A shared
+  code always needs the 12-digit comparison, even if an invite claims to be a QR or vouch
+  one.
+- **The sealed invite.** The owner seals the owner key, the owner's name, the project id
+  and the project name with a key derived from the code's secret (HKDF-SHA-256, then
+  AES-256-GCM; the AAD binds your account id, the owner id and the project id). The
+  rendezvous only carries the sealed blob. This loader opens it only with the current or
+  a recently spent code's secret, checks `owner_key` hashes to `owner_id`, and otherwise
+  shows nothing, pins nothing and spends nothing.
+- **One use.** The first board that opens on a code spends it and a new code appears at
+  once. A second board on a spent code is flagged **Two boards came for one code**, the
+  loader sends the owner a signed "spent", and both boards need the 12 digits before
+  either can be accepted. An exact replay of an accepted board is ignored.
+- **12 digits.** The loader computes the code itself from the sealed owner key and this
+  device's key, and shows it before Accept when the code was shared, when it was a code
+  invite, when a second board came, or when an owner name now has a different owner id.
+  The owner's machine sees the same code; the owner confirms on its side. The `code` in a
+  `pending` frame is never trusted or shown.
+- **Pins.** Per `owner_id`, the key in the sealed invite is pinned when you accept. Every
+  connection must prove that key over the DTLS fingerprints (`dash-bind-v2`); a different
+  key is the loud **Stop: key changed** alarm. A different `owner_id` with the same name
+  is not merged: it needs the 12 digits.
 - **Replacing a pin.** If an owner tells you, in person or by phone, that they set up
-  their machine again, open **Owners pinned** (under This device), find them, type
-  their username and tap **Forget this key**. The next connection pins the new key, and
-  you compare the code again. Never do this because the loader said the key changed: that
-  is exactly what an attack looks like.
+  their machine again, open **Owners pinned** (under This device), find them, type their
+  name and tap **Forget this key**. The next invite pins the new key, and you compare the
+  code again. Never do this because the loader said the key changed: that is exactly what
+  an attack looks like.
 
 ## Adding a device
 
 Once an owner's machine knows one of your devices, it won't trust a new one on first use;
-one of yours vouches for it. On the **new** device, open **This browser** (under This device) in the pane and copy its
-add-device code. On a device the owner already knows, with a board open, paste it under
-**Add a device**; the loader shows the new device's id (check that the new device shows
-the same), and sends the vouching message over that board's connection. Then tap
-**Reconnect** on the new device.
+one of yours vouches for it. On the **new** device, open **Your invite code** (under This
+device) and copy the `BB1` code it shows. On a device the owner already knows, with a board
+open, paste it under **This browser → Add a device**. The loader fetches the new device's
+key, checks it hashes to the code's id, and tells every owner's machine you have a board
+with over a `dash-device-v2` signature. Each owner's machine seals a `via: "vouch"` invite
+for the new device; it shows **added by your <device>** and opens without the 12 digits if
+the code was scanned in person, or with them if it was copied or sent. An owner whose
+machine is asleep is remembered and retried when you next open that board.
 
-The code is one line:
-
-```
-dash-add-v1 <alg> <key> <check> <label>
-```
-
-`alg` is `ed25519` or `p256`, `key` the device's public key (standard padded base64 of
-the raw key), `label` the device's name (1 to 40 characters, may contain spaces, last on
-the line), and `check` the first 4 bytes, in lowercase hex, of
-SHA-256(`"dash-add-v1\n" + alg + "\n" + key + "\n" + label`), so a typo fails instead of
-adding a wrong key. A QR code may come later.
+The new device's own code is the same `BB1` code; the old device decodes it, not a
+username. The wire messages are in the dashboard's `link/PROTOCOL.md` v2.
 
 ## Offline
 
@@ -277,12 +296,14 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 ## Testing it
 
 - **The self-test:** open `/test/` (here, or a local copy served over http on
-  `127.0.0.1`). It runs `loader.js`'s own functions against the protocol's worked example
-  (safety code, device id, fingerprints, the bind strings and an Ed25519 signature byte
-  for byte), plus base64, pieces, paths and add-device codes, and prints PASS or FAIL.
+  `127.0.0.1`). It runs `loader.js`'s own functions against the v2 worked examples (account
+  ids, the `BB1` codes, the code hash, the sealed blob and its AAD, the 12-digit codes,
+  the spent and bind signatures, the add-device signature, and the P-256 vector), plus
+  code rejections, wrong-secret/wrong-id seals, the anti-downgrade and single-use
+  decisions, base64, pieces and paths, and prints PASS or FAIL.
 - **End to end:** the dashboard's `tests/loader-test.mjs` (`node tests/loader-test.mjs
   <this folder>`) starts a local rendezvous, an owner's machine and headless Chrome, and
-  plays a guest from sign-up to removal.
+  plays a guest from her code to removal.
 - **A copy against a local rendezvous.** The published loader has no switch for its
   rendezvous: no query parameter, no setting. A test serves a rewritten copy instead:
   1. in `loader.js`, change `const DASH = "https://dash.bashboard.org";` to the local
