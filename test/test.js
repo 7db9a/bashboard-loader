@@ -51,6 +51,9 @@
     eq("the code reads back", [dec.guestID, hex(dec.secret), dec.name].join("|"), [guestID, hex(secret), "Alice"].join("|"));
     const qr = qrSvg(codeAlice);
     eq("the code draws as an inline SVG QR", qr.startsWith("<svg") && qr.endsWith("</svg>") && (qr.match(/<rect/g) || []).length > 20, true);
+    eq("a 213-byte QR uses version 10 (a 65-module box with the quiet zone)", qrSvg("x".repeat(213)).includes('viewBox="0 0 65 65"'), true);
+    let qrTooLong = false; try { qrSvg("x".repeat(214)); } catch { qrTooLong = true; }
+    eq("214 bytes is too long for versions 1–10", qrTooLong, true);
     eq("O and I read as 0 and 1", (await decodeCode("BB1-" + codeAlice.slice(4).replace(/0/g, "O").replace(/1/g, "I"))).guestID, guestID);
     for (const [name, bad] of [
       ["a bad prefix", "BB2-" + codeAlice.slice(4)],
@@ -92,7 +95,7 @@
     eq("…and one already flagged is only flagged", spentDecision({ vouch: false, shared: false, via: "code", exactReplay: false, first: false, twice: true }), "flag");
     eq("an exact replay is ignored", spentDecision({ vouch: false, shared: false, via: "code", exactReplay: true, first: false, twice: false }), "ignore");
     eq("several owners may vouch on one code", spentDecision({ vouch: true, shared: false, via: "vouch", exactReplay: false, first: false, twice: false }), "vouch");
-    eq("a shared vouch code is compared, not flagged", [needsCompare({ via: "vouch", shared: true }), spentDecision({ vouch: true, shared: true, via: "vouch", exactReplay: false, first: false, twice: false })].join(), "true,vouch");
+    eq("a shared vouch code is compared, and a second one is flagged", [needsCompare({ via: "vouch", shared: true }), spentDecision({ vouch: true, shared: true, via: "vouch", exactReplay: false, first: false, twice: false })].join(), "true,spend");
 
     // Still true from v1: the wire limits and the paths a board may ask for.
     const body = "é\"\\\x01😀".repeat(5000) + "end";

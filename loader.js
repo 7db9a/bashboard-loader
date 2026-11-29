@@ -139,7 +139,7 @@ function needsCompare({ via, shared, twice, sameName }) {
 // one already flagged (flag).
 function spentDecision({ vouch, shared, via, exactReplay, first, twice }) {
   if (exactReplay) return "ignore";
-  if (vouch && via === "vouch") return "vouch";
+  if (vouch && !shared && via === "vouch") return "vouch";
   if (first) return "first";
   return twice ? "flag" : "spend";
 }
@@ -199,7 +199,7 @@ function rsRemainder(data, deg) { const gen = rsGen(deg), rem = new Array(deg).f
 function qrSvg(text) {
   const bytes = enc.encode(text);
   let ver = 1;
-  for (; ver <= 10; ver++) if (bytes.length <= QR_BLOCKS[ver][3] * QR_BLOCKS[ver][2] + QR_BLOCKS[ver][5] * QR_BLOCKS[ver][4] - 2) break;
+  for (; ver <= 10; ver++) if (bytes.length <= QR_BLOCKS[ver][3] * QR_BLOCKS[ver][2] + QR_BLOCKS[ver][5] * QR_BLOCKS[ver][4] - (ver >= 10 ? 3 : 2)) break;
   if (ver > 10) throw new Error("QR too long");
   const [total, ecLen, b1, d1, b2, d2] = QR_BLOCKS[ver];
   const size = 17 + 4 * ver, mod = Array.from({ length: size }, () => Array(size).fill(false));
@@ -229,7 +229,7 @@ function qrSvg(text) {
   // data codewords
   const bits = [];
   const push = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >> i) & 1); };
-  push(4, 4); push(bytes.length, 8); for (const b of bytes) push(b, 8);
+  push(4, 4); push(bytes.length, ver >= 10 ? 16 : 8); for (const b of bytes) push(b, 8);
   const cap = d1 * b1 + d2 * b2;
   for (let i = 0; i < 4 && bits.length < cap * 8; i++) bits.push(0);
   while (bits.length % 8) bits.push(0);
@@ -374,6 +374,12 @@ async function markAccepted(secret, ownerID, projectID) {
 async function markTwice(secret) {
   const s = spentCodes.find(x => x.secret === secret);
   if (s && !s.twice) { s.twice = true; await dbPut("kv", "spentCodes", spentCodes); }
+}
+async function rememberBoard(x) {
+  const k = x.invite.owner_id + "/" + x.invite.project_id;
+  accepted[k] = { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name,
+    project: x.seal.project_name, via: x.seal.via, vouchFrom: x.seal.vouch_from || "" };
+  await dbPut("kv", "acceptedBoards", accepted);
 }
 
 // ---------------------------------------------------------------- the rendezvous
@@ -531,8 +537,8 @@ class Channel {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
       const pin = await dbGet("pins", pinKey(ownerID));
       this.board.seen = f.key;
-      if (!pin || f.key !== pin.key || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce)))
-        return this.end("owner-key");
+      if (!pin || f.key !== pin.key || await accountID("ed25519", f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce)))
+        return this.end("key-changed", true);
       this.bound = true;
     } else if (!this.bound) {
       if (f.t !== "error") return this.end("bad-frame", true);
@@ -658,7 +664,7 @@ const SAY = {
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
-let current = null, invites = [];
+let current = null, invites = [], accepted = {};
 
 // ---------------------------------------------------------------- one board sets up at a time
 const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
@@ -910,6 +916,11 @@ async function showInvites() {
   const n = ++invSeq;
   let j; try { j = await rv("GET", "/v2/invites"); } catch (e) { return note(say(e.code)); }
   if (n !== invSeq || !session) return;
+  accepted = (await dbGet("kv", "acceptedBoards")) || {};
+  const acceptedNow = (j.received || []).filter(i => i.state === "accepted");
+  let changed = false;
+  for (const k of Object.keys(accepted)) if (!acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
+  if (changed) await dbPut("kv", "acceptedBoards", accepted);
   await ensureCode();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
   const out = [];
@@ -936,14 +947,16 @@ async function showInvites() {
   for (const x of activeOnes) { const k = x.invite.owner_id + "/" + x.invite.project_id; groups.set(k, (groups.get(k) || []).concat(x)); }
   if (groups.size) {
     const first = [...groups.values()][0][0];
-    const allVouch = activeOnes.every(x => x.seal.via === "vouch");
+    const oldSecret = activeCode.secret;
+    const allVouch = activeOnes.every(x => x.seal.via === "vouch" && !x.shared);
+    await rotateCode(first.seal.owner_name, first.invite.owner_id, first.invite.project_id, first.seal.via === "vouch");
+    for (const x of out) if (x.active) { x.active = false; x.spent = spentCodes[0]; }
     if (!allVouch && groups.size > 1) {
       for (const x of activeOnes) x.twice = x.requiresCompare = true;
       for (const x of activeOnes) await sendSpent(x);
-      await markTwice(activeCode.secret);
+      await markTwice(oldSecret);
+      for (const x of out) if (x.spent && x.spent.secret === oldSecret) x.spent.twice = true;
     }
-    await rotateCode(first.seal.owner_name, first.invite.owner_id, first.invite.project_id, first.seal.via === "vouch");
-    for (const x of out) if (x.active) { x.active = false; x.spent = spentCodes[0]; }
   }
   for (const x of out) if (x.spent && x.spent.twice) x.twice = x.requiresCompare = true;
   for (const x of out) {
@@ -957,7 +970,9 @@ async function showInvites() {
     x.twice = x.requiresCompare = true;
   }
   for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
-  invites = out;
+  const auto = out.filter(x => x.seal.via === "vouch" && !x.shared && !x.twice && !x.sameName);
+  for (const x of auto) await autoAccept(x);
+  invites = out.filter(x => !auto.includes(x));
   renderBoards();
 }
 async function sendSpent(x) {
@@ -974,6 +989,7 @@ async function acceptInvite(x) {
     await rv("POST", "/v2/invites/accept", { owner_id: x.invite.owner_id, project_id: x.invite.project_id });
     await pinOwner(x.seal);
     await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    await rememberBoard(x);
     invites = invites.filter(i => i !== x);
     openBoard({ owner_id: x.invite.owner_id, project_id: x.invite.project_id, seal: x.seal, shared: x.shared, twice: x.twice });
     if (isPhone()) closePane();
@@ -983,6 +999,15 @@ async function acceptInvite(x) {
 async function declineInvite(x) {
   try { await rv("POST", "/v2/invites/remove", { owner_id: x.invite.owner_id, project_id: x.invite.project_id, guest_id: session.id }); } catch (e) { return note(say(e.code, "")); }
   invites = invites.filter(i => i !== x); renderBoards(); showInvites();
+}
+async function autoAccept(x) {
+  try {
+    await rv("POST", "/v2/invites/accept", { owner_id: x.invite.owner_id, project_id: x.invite.project_id });
+    await pinOwner(x.seal);
+    await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    await rememberBoard(x);
+    openBoard({ owner_id: x.invite.owner_id, project_id: x.invite.project_id, seal: x.seal, shared: x.shared, twice: x.twice });
+  } catch (e) { note(say(e.code, x.seal.owner_name)); }
 }
 
 function inviteCard(x) {
@@ -999,10 +1024,22 @@ function inviteCard(x) {
 function renderBoards() {
   if (!session) return;
   const rows = new Map();
+  for (const [k, a] of Object.entries(accepted)) rows.set(k, { ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project, accepted: true });
   for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, local: true });
   for (const x of invites) rows.set(x.invite.owner_id + "/" + x.invite.project_id, { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name, project: x.seal.project_name });
   const line = (o, p, b) => { const [cls, word] = b ? b.word : ["", ""]; return h("span", { className: "bline" }, h("span", { className: "bowner" }, o + "'s"), b && b.vouchFrom ? h("span", { className: "chip on" }, `added by your ${b.vouchFrom}`) : null, word ? h("span", { className: "chip " + cls }, word) : null); };
-  const pick = (o, p) => () => { const x = invites.find(i => i.invite.owner_id === o && i.invite.project_id === p); if (x) return; const b = boards.get(o + "/" + p); if (b) { show(b); if (isPhone()) closePane(); } };
+  const pick = (o, p) => () => {
+    const x = invites.find(i => i.invite.owner_id === o && i.invite.project_id === p);
+    if (x) return;
+    const b = boards.get(o + "/" + p);
+    if (b) { show(b); if (isPhone()) closePane(); return; }
+    const a = accepted[o + "/" + p];
+    if (a) {
+      openBoard({ owner_id: a.ownerID, project_id: a.projectID, shared: true, twice: false,
+        seal: { owner_id: a.ownerID, project_id: a.projectID, owner_name: a.owner, project_name: a.project, via: a.via, vouch_from: a.vouchFrom || undefined } });
+      if (isPhone()) closePane();
+    }
+  };
   $("#blist").replaceChildren(...[...rows.values()].map(i => {
     const b = boards.get(i.ownerID + "/" + i.projectID), cur = !!b && b === current;
     return h("li", { className: cur ? "current" : "" }, h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i.ownerID, i.projectID) },
@@ -1118,6 +1155,7 @@ async function home() {
   root.classList.add("in"); paneShown();
   $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
   await loadDevice();
+  accepted = (await dbGet("kv", "acceptedBoards")) || {};
   $("#device-id").textContent = shortID(device.id); $("#deviceLine").textContent = device.label;
   ownersCount();
   $("#label").value = device.label;
