@@ -134,8 +134,8 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `1e536ad2ab44f1814756781b109bfff52d9dd4e024d0f5193607113fb0bc957c` |
-| `loader.js` | `1ad7da8f2bfed5130ef47767f812c7c509e1fc47a27ed961b8e32fb09937b46c` |
+| `index.html` | `91f26ec48a35e4e6726c978985a614ad146f5338871913ffbf6553bf9e706ecd` |
+| `loader.js` | `5f0826ac29349d8884316e57c44076fd49146ca5a6cfa46a6c949212c2e269ba` |
 | `loader.css` | `57b13ccbf5d16ebbc9c6922e2c1cbbc8fda6d3d7263731ef6012dce6eaf864ac` |
 | `frame.html` | `b5c047db53c9ae3daa609edb0482d3f2a8581ffd13a36b94168b2caf78249ddd` |
 | `sw.js` | `4006e1fa201486b8b6f3a9fbed2b95040c1bb888a5b15b0c9939b5ef8383cd9a` |

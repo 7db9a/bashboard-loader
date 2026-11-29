@@ -792,6 +792,7 @@ class Board {
   }
   gone(code, rv) {
     this.boots = 0; this.code = code; this.rv = rv && code !== "network";
+    if (code === "removed" || code === "device-removed") return this.forget();
     if (this.closed) return this.frameDrop();
     const again = AGAIN.has(code);
     if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`;
@@ -816,6 +817,11 @@ class Board {
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
       h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
     if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
+  }
+  async forget() {
+    delete accepted[this.key];
+    try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
+    this.close();
   }
   close() {
     this.closed = true; queue.drop(this);
@@ -969,6 +975,8 @@ async function showInvites() {
     await sendSpent(x); await markTwice(x.secret);
     x.twice = x.requiresCompare = true;
   }
+  // Marking one invite twice marks the first board on that code too, in this same render.
+  for (const x of out) if (x.spent && x.spent.twice) x.twice = x.requiresCompare = true;
   for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
   const auto = out.filter(x => x.seal.via === "vouch" && !x.shared && !x.twice && !x.sameName);
   for (const x of auto) await autoAccept(x);
