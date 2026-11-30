@@ -195,6 +195,10 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 .dialogbar h2 { font-size: 17px; margin: 0; }
 #codeDialogCard .invite { margin: 8px 16px 16px; box-shadow: none; background: transparent; padding: 0; }
 #codeDialogCard .invite h2 { display: none; }
+#ownerBody { padding: 4px 20px 0; }
+#ownerBody p { margin: 0 0 8px; }
+.owner-actions { display: flex; gap: 8px; justify-content: flex-end; padding: 8px 20px 16px; }
+.owner-actions button { min-height: 38px; }
 @media (max-width: 799px) {
   .bacts button, .acts .pill { min-height: 44px; }
   .invite { margin-top: 12px; }

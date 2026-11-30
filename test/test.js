@@ -101,8 +101,12 @@
     const body = "é\"\\\x01😀".repeat(5000) + "end";
     const fr = pieces({ t: "req", id: 3, method: "POST", path: "/api/p/demo/chat" }, body).map(s => JSON.parse(s));
     eq("pieces: joined back whole", fr.map(f => f.body).join(""), body);
-    const ok = [["GET", "/"], ["GET", "/api/p/demo/state"], ["POST", "/api/p/demo/notes"], ["DELETE", "/api/p/demo/notes/abc"]];
-    const no = [["GET", "/api/p/other/state"], ["POST", "/api/p/demo/kickoff"], ["GET", "/api/p/demo/guests"], ["PUT", "/api/p/demo/notes"]];
+    const ok = [["GET", "/"], ["GET", "/api/p/demo/state"], ["GET", "/api/p/demo/changes/card-one"],
+      ["POST", "/api/p/demo/notes"], ["DELETE", "/api/p/demo/notes/abc"],
+      ["POST", "/api/p/demo/kickoff"], ["POST", "/api/p/demo/owner/challenge"],
+      ["POST", "/api/p/demo/owner/stepup"], ["POST", "/api/p/demo/owner/enroll"]];
+    const no = [["GET", "/api/p/other/state"], ["GET", "/api/p/demo/changes"], ["GET", "/api/p/demo/guests"],
+      ["PUT", "/api/p/demo/notes"], ["POST", "/api/p/demo/owner/leases"], ["DELETE", "/api/p/demo/chat/x"]];
     eq("paths allowed for demo", ok.every(([m, p]) => allowed("demo", m, p)), true);
     eq("paths refused", no.filter(([m, p]) => allowed("demo", m, p)).map(x => x.join(" ")).join(", "), "");
     eq("base64: URL-safe refused", (() => { try { unb64("-_-_"); return "taken"; } catch { return "refused"; } })(), "refused");

@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.0.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.1.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -134,15 +134,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `91f26ec48a35e4e6726c978985a614ad146f5338871913ffbf6553bf9e706ecd` |
-| `loader.js` | `5f0826ac29349d8884316e57c44076fd49146ca5a6cfa46a6c949212c2e269ba` |
-| `loader.css` | `57b13ccbf5d16ebbc9c6922e2c1cbbc8fda6d3d7263731ef6012dce6eaf864ac` |
-| `frame.html` | `b5c047db53c9ae3daa609edb0482d3f2a8581ffd13a36b94168b2caf78249ddd` |
-| `sw.js` | `4006e1fa201486b8b6f3a9fbed2b95040c1bb888a5b15b0c9939b5ef8383cd9a` |
+| `index.html` | `0419f3cb0c7a53ec56823d0ae02a9509e20512da9696ba6000e6d79f41a5be24` |
+| `loader.js` | `30d530855c6cd6709981d3c9f3e82ae9cdabfbe60e5fa0f8fb5df0edcee70258` |
+| `loader.css` | `8101051c395e8b2b8a65240404b8245fd7191165858de3ab1892efb3ff5079fd` |
+| `frame.html` | `75cf40f0ff3c687bf9353b8e98106b1624eea5e915d722b53492d85b9bc4e986` |
+| `sw.js` | `06524e57245b762bca8fb6eaac051f97e77609ba42b756ac8d32dd948311e592` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `5bbb1310e3633db55ef74e0f2c4363fd3cf6c364836fda0600eec60ce278a10a` |
+| `test/test.js` | `377e9d6a133524a20aa644f8634a32c8ecc90f495d2ce54facaaf98320b22388` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -188,10 +188,18 @@ A board finds `window.DASH_LOADER` when it runs inside the loader (the frame pro
 still v1; the guest channel behind it is v2):
 
 ```js
-DASH_LOADER = { v: 1, owner: "ann", project: "demo", user: "bo",
+DASH_LOADER = { v: 1, ownerName: "ann", project: "demo", user: "bo",
+                owner: { get(options), create(options) },  // since 2.1.0: WebAuthn, top level
                 request(method, path, body),    // → Promise of {status, type, body}
                 band() }                        // since 1.2.0: "I draw the top band"
 ```
+
+`owner` (since 2.1.0) is the owner lease's step-up ceremony. The board's frame has an opaque
+origin and cannot run WebAuthn, so it asks the loader, at the loader's own origin, to run
+`navigator.credentials.get` or `.create`; the loader shows its own dialog, runs the call
+from the button's click (the browser's user activation), and returns the credential. The
+owner's machine issued the challenge and verifies the result, so the loader only does the
+origin-correct ceremony. A board that has no owner lease never calls it.
 
 `band()` (since 1.2.0; a board checks that it is there) says the board draws its own top
 band with the opener's place kept free at its left (48 px round; 14 px from the left and 12 px
@@ -214,14 +222,26 @@ Between `frame.html` and the loader, over the port, every message carries `v: 1`
 | --- | --- |
 | frame → loader (window) | `{t: "boot"}`, once |
 | loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port |
-| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}` |
-| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}` |
+| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}` |
+| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}` |
+
+The owner messages travel over that board's own private `MessagePort` (the one `request`
+uses), and the loader accepts them only for the active open board whose channel is ready,
+only for its own `location.hostname`, and one at a time. The `get` options carry the
+challenge and `allowCredentials`; `create` carries the challenge, the user handle and
+`excludeCredentials`. The result is base64url: `get` returns `clientDataJSON`,
+`authenticatorData`, `signature` and `userHandle`; `create` returns `clientDataJSON` and
+`attestationObject`.
 
 The loader sends on only the methods and paths a board needs, for that frame's project
 (`GET /`, `/index.html`, `/p/P`, `/api/projects`, `/api/p/P/state`,
-`/api/p/P/chat/<thread>`; `POST /api/p/P/notes`, `/api/p/P/notes/<note>`,
-`/api/p/P/chat`; `DELETE /api/p/P/notes/<note>`), answering anything else itself with
-403 `{"error": "not-allowed"}`. The owner's machine checks the same list again.
+`/api/p/P/chat/<thread>`, `/api/p/P/changes/<card>`; `POST /api/p/P/notes`,
+`/api/p/P/notes/<note>`, `/api/p/P/chat`, `/api/p/P/kickoff`, `/api/p/P/land`,
+`/api/p/P/merge`, `/api/p/P/manager`, `/api/p/P/lander`, `/api/p/P/skip`,
+`/api/p/P/owner/challenge`, `/api/p/P/owner/stepup`, `/api/p/P/owner/enroll/challenge`,
+`/api/p/P/owner/enroll`; `DELETE /api/p/P/notes/<note>`), answering anything else itself
+with 403 `{"error": "not-allowed"}`. The owner's machine checks the same list again, and
+decides whether the device may do each one: the loader never grants an owner action.
 
 The guest channel itself (the binding, frames, pieces, adding devices) is specified in
 the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.

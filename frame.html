@@ -12,28 +12,46 @@
 // writes the page into itself. README.md, "The board's frame", says why it is built so.
 (() => {
   if (parent === self) return;
-  let port = null, next = 0;
-  const waiting = new Map();
+  let port = null, next = 0, ownerNext = 0;
+  const waiting = new Map(), ownerWaiting = new Map();
   addEventListener("message", e => {
     const d = e.data;
     if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
     port = e.ports[0];
     port.onmessage = m => {
+      const r = m.data;
       // the loader's word on the look and its rail, once the page said it draws its band
-      if (m.data && m.data.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: m.data.look, rail: !!m.data.rail } }));
-      const r = m.data, w = r && waiting.get(r.id);
+      if (r && r.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: r.look, rail: !!r.rail } }));
+      // the owner ceremony's result: a credential, or why there isn't one
+      if (r && r.t === "owner-result") {
+        const w = ownerWaiting.get(r.id);
+        if (!w) return;
+        ownerWaiting.delete(r.id);
+        if (r.ok) w.ok(r.credential);
+        else w.no(Object.assign(new Error(r.error || "failed"), { code: r.error, message: r.message }));
+        return;
+      }
+      const w = r && waiting.get(r.id);
       if (!w) return;
       waiting.delete(r.id);
       if (r.t === "res") w.ok({ status: r.status, type: r.type, body: r.body });
       else w.no(new Error("gone: " + r.code));
     };
+    const owner = kind => options => new Promise((ok, no) => {
+      const id = ++ownerNext;
+      ownerWaiting.set(id, { ok, no });
+      port.postMessage({ v: 1, t: "owner", id, kind, options });
+    });
     window.DASH_LOADER = Object.freeze({
-      v: 1, owner: d.owner, project: d.project, user: d.user,
+      v: 1, ownerName: d.owner, project: d.project, user: d.user,
       request: (method, path, body) => new Promise((ok, no) => {
         const id = ++next;
         waiting.set(id, { ok, no });
         port.postMessage({ v: 1, t: "req", id, method, path, body });
       }),
+      // The top-level loader runs WebAuthn; the page only asks for the ceremony and gets
+      // the credential back. The server issued the challenge and verifies the result.
+      owner: Object.freeze({ get: owner("get"), create: owner("create") }),
       band: () => port.postMessage({ v: 1, t: "band" }), // the page draws its own top band, with room for the loader's opener
 
     });

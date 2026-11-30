@@ -1,7 +1,7 @@
 // The loader's service worker: it serves the loader's own files from its cache, and leaves
 // every other request alone (the rendezvous, the boards' channels: never cached). A new
 // release changes VERSION here, so the browser installs the new files all at once.
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "manifest.webmanifest", "icon.svg"];
 const base = new URL("./", self.location).href;
 self.addEventListener("install", e => e.waitUntil(caches.open(VERSION)

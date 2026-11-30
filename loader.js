@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -20,6 +20,12 @@ function unb64(s) { // only standard padded base64, and only its one spelling of
   const b = Uint8Array.from(atob(s), c => c.charCodeAt(0));
   if (b64(b) !== s) throw new Error("bad base64");
   return b;
+}
+const b64u = b => b64(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function unb64u(s) { // the page and the server speak base64url, no padding
+  if (typeof s !== "string" || !/^[A-Za-z0-9_-]*$/.test(s)) throw new Error("bad base64url");
+  const p = s.replace(/-/g, "+").replace(/_/g, "/");
+  return unb64(p + "=".repeat((4 - p.length % 4) % 4));
 }
 const sha256 = async x => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof x === "string" ? enc.encode(x) : x));
 const KEYGEN = { ed25519: { name: "Ed25519" }, p256: { name: "ECDSA", namedCurve: "P-256" } };
@@ -666,6 +672,119 @@ const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).
 const boards = new Map();
 let current = null, invites = [], accepted = {};
 
+// ---------------------------------------------------------------- the owner ceremony (top level)
+// The board's frame has an opaque origin, so it cannot run WebAuthn. It asks the loader (this
+// top-level page, at the loader's own origin) for a ceremony and gets the credential back;
+// server.py issued the challenge and verifies the result. A click on the dialog's button is
+// the user activation the browser wants, and the browser asks for the fingerprint/PIN.
+let ownerPending = null;
+
+function ownerResult(board, id, ok, value) {
+  const p = ownerPending;
+  if (!p || p.board !== board || p.id !== id) return;
+  ownerPending = null;
+  const dlg = $("#ownerDialog");
+  if (dlg && dlg.open) dlg.close();
+  if (board.port) board.port.postMessage(ok
+    ? { v: 1, t: "owner-result", id, ok: true, credential: value }
+    : { v: 1, t: "owner-result", id, ok: false, error: value.error, message: value.message });
+}
+
+function ownerCancel(board, id) {
+  ownerResult(board, id, false, { error: "cancelled", message: "The confirmation was closed." });
+}
+
+function ownerGetOptions(o) {
+  return {
+    challenge: unb64u(o.challenge), rpId: o.rpId,
+    allowCredentials: (Array.isArray(o.allowCredentials) ? o.allowCredentials : [])
+      .map(c => ({ type: "public-key", id: unb64u(c && c.id) })),
+    userVerification: "required", timeout: Number(o.timeout) || 60000,
+  };
+}
+
+function ownerCreateOptions(o) {
+  const user = o.user && typeof o.user === "object" ? o.user : {};
+  return {
+    rp: { id: o.rpId, name: "Bashboard" },
+    user: { id: unb64u(user.id), name: String(user.name || "device"),
+            displayName: String(user.displayName || user.name || "device") },
+    challenge: unb64u(o.challenge),
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }], // ES256 / P-256 only
+    authenticatorSelection: { userVerification: "required", residentKey: "preferred" },
+    attestation: "none", timeout: Number(o.timeout) || 60000,
+    excludeCredentials: (Array.isArray(o.excludeCredentials) ? o.excludeCredentials : [])
+      .map(c => ({ type: "public-key", id: unb64u(c && c.id) })),
+  };
+}
+
+function ownerCredential(cred, kind) {
+  const raw = b64u(new Uint8Array(cred.rawId)), r = cred.response;
+  const out = { id: raw, rawId: raw, type: "public-key",
+                response: { clientDataJSON: b64u(new Uint8Array(r.clientDataJSON)) } };
+  if (kind === "create") out.response.attestationObject = b64u(new Uint8Array(r.attestationObject));
+  else {
+    out.response.authenticatorData = b64u(new Uint8Array(r.authenticatorData));
+    out.response.signature = b64u(new Uint8Array(r.signature));
+    out.response.userHandle = r.userHandle ? b64u(new Uint8Array(r.userHandle)) : null;
+  }
+  return out;
+}
+
+function ownerCeremony(board, d) {
+  const reply = (ok, value) => {
+    if (board.port) board.port.postMessage(ok
+      ? { v: 1, t: "owner-result", id: d.id, ok: true, credential: value }
+      : { v: 1, t: "owner-result", id: d.id, ok: false, error: value.error, message: value.message });
+  };
+  if (!Number.isInteger(d.id) || !["get", "create"].includes(d.kind) ||
+      !d.options || typeof d.options !== "object")
+    return reply(false, { error: "bad-request", message: "bad ceremony" });
+  if (current !== board || !board.ch || board.ch.over || board.ch.state !== "ready")
+    return reply(false, { error: "bad-request", message: "this board isn't open" });
+  if (ownerPending) return reply(false, { error: "busy", message: "another confirmation is open" });
+  if (d.options.rpId !== location.hostname)
+    return reply(false, { error: "bad-request", message: "the ceremony is for another origin" });
+  if (!navigator.credentials || !window.PublicKeyCredential)
+    return reply(false, { error: "unsupported", message: "This browser can't use a passkey." });
+  const dlg = $("#ownerDialog"), title = $("#ownerTitle"), body = $("#ownerBody"), go = $("#ownerGo");
+  if (!dlg || !title || !body || !go)
+    return reply(false, { error: "unsupported", message: "The loader has no confirmation dialog." });
+  ownerPending = { board, id: d.id, reply };
+  title.textContent = d.kind === "create" ? "Add a passkey" : "Confirm it's you";
+  body.replaceChildren(
+    h("p", {}, d.kind === "create"
+      ? `Add a passkey to this browser for ${board.project} · ${board.owner}.`
+      : `Act as the owner of ${board.project} · ${board.owner} for this action.`),
+    h("p", { className: "hint" }, "Your browser will ask for your fingerprint, face or PIN."));
+  go.textContent = d.kind === "create" ? "Create passkey" : "Use passkey";
+  go.disabled = false;
+  const close = () => ownerCancel(board, d.id);
+  const closeBtn = $("#ownerClose"), cancelBtn = $("#ownerCancel");
+  if (closeBtn) closeBtn.onclick = close;
+  if (cancelBtn) cancelBtn.onclick = close;
+  dlg.oncancel = e => { e.preventDefault(); close(); };
+  go.onclick = async () => {
+    go.disabled = true;
+    try {
+      const cred = d.kind === "create"
+        ? await navigator.credentials.create({ publicKey: ownerCreateOptions(d.options) })
+        : await navigator.credentials.get({ publicKey: ownerGetOptions(d.options) });
+      if (!cred) throw Object.assign(new Error("The browser returned no credential."), { code: "failed" });
+      ownerResult(board, d.id, true, ownerCredential(cred, d.kind));
+    } catch (e) {
+      const code = e && e.name === "NotAllowedError" ? "cancelled"
+        : e && e.name === "NotSupportedError" ? "unsupported" : "failed";
+      if (!dlg.open) return;
+      body.append(h("p", { className: "error" }, code === "cancelled"
+        ? "That didn't work. Try again, or Cancel."
+        : say(code, board.owner)));
+      go.disabled = false;
+    }
+  };
+  dlg.showModal();
+}
+
 // ---------------------------------------------------------------- one board sets up at a time
 const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
   "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store"]);
@@ -771,7 +890,7 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
+  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
   booted(e) {
     if (this.port) return this.frame();
     const mc = new MessageChannel();
@@ -783,6 +902,7 @@ class Board {
   fromPage(d) {
     const port = this.port, ch = this.ch;
     if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); return this.tell(); }
+    if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
     if (!allowed(this.project, d.method, d.path) || (d.body !== undefined && typeof d.body !== "string"))
@@ -1247,8 +1367,12 @@ function allowed(project, method, path) {
   const p = path === "/" ? [] : path.slice(1).split("/");
   if (p.some(s => s === "" || s === "." || s === "..")) return false;
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
-  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*");
-  if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat");
+  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*") || is("api", "p", project, "changes", "*");
+  if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat")
+    || is("api", "p", project, "kickoff") || is("api", "p", project, "land") || is("api", "p", project, "merge")
+    || is("api", "p", project, "manager") || is("api", "p", project, "lander") || is("api", "p", project, "skip")
+    || is("api", "p", project, "owner", "challenge") || is("api", "p", project, "owner", "stepup")
+    || is("api", "p", project, "owner", "enroll", "challenge") || is("api", "p", project, "owner", "enroll");
   return method === "DELETE" && is("api", "p", project, "notes", "*");
 }
 
