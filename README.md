@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.1.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -62,6 +62,21 @@ loader then keeps its own band above it on a phone, and the opener beside it on 
      encrypted connection are the proof.
 4. The board opens. A new code is shown straight away, for the next person. Next time,
    your boards open without a code.
+
+**By a QR or a one-time link.** An owner can also show a QR or send a
+`https://loader.bashboard.org/#…` link. The fragment carries only opaque ids, a one-time
+secret and the owner's public key; this page wipes it before anything else (and on a
+second link in the same tab). A copied link waits for the owner's approval; if they are
+not pinned yet, this page asks you to check the same 12 digits they see. An in-person QR
+admits you after one tap, "you scanned this from the owner's screen", when the owner is not
+pinned yet. The invite works once and for 10 minutes, and the owner can cancel it; the
+loader keeps a pending one until then, and your `BB1` code is untouched.
+
+**A passkey enrollment link.** The laptop's owner-lease panel shows the one-time code as a
+QR above the 10 characters. Scanning it opens the board this device already has pinned and
+fills the code into the board's “Add a passkey” dialog, so a tap on **Continue** and Face
+ID/Touch ID is enough; the manual code below the QR still works. The server keeps the same
+5-minute life, single use and five wrong tries.
 
 The loader asks the browser to keep this page's storage (`navigator.storage.persist()`)
 when you make your code. If it hasn't promised to (a private window, or a browser that
@@ -134,11 +149,11 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `0419f3cb0c7a53ec56823d0ae02a9509e20512da9696ba6000e6d79f41a5be24` |
-| `loader.js` | `30d530855c6cd6709981d3c9f3e82ae9cdabfbe60e5fa0f8fb5df0edcee70258` |
+| `index.html` | `135ededb298f6d75d9393de80c62bd46331ea854ce06b6e163ad8af48ae7fad7` |
+| `loader.js` | `a9cb15040de040ebf785fc43268d2a28dae4dccb6ea78ca0bc31f7562db58794` |
 | `loader.css` | `8101051c395e8b2b8a65240404b8245fd7191165858de3ab1892efb3ff5079fd` |
-| `frame.html` | `75cf40f0ff3c687bf9353b8e98106b1624eea5e915d722b53492d85b9bc4e986` |
-| `sw.js` | `06524e57245b762bca8fb6eaac051f97e77609ba42b756ac8d32dd948311e592` |
+| `frame.html` | `0cf8e0067165c1ed214fb078d9e58a61a6f8e492d71e961645f04856f20d458a` |
+| `sw.js` | `4e1bb95bbda9108f1d053ae397332102bfe8dc95b8d830369d52878baedd3a1c` |
 | `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
 | `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |

@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -52,6 +52,57 @@ async function verifyOwner(key, sig, msg) { // the owner always signs with Ed255
 }
 const accountID = async (alg, key) => hex((await sha256(alg + "\n" + key)).slice(0, 16));
 const shortID = id => String(id || "").slice(0, 16);
+
+// ---------------------------------------------------------------- the URL fragment
+// Two kinds arrive after '#' and are wiped before the first await: a guest invite
+// (0x01 in person, 0x02 copied link; 65 bytes) and a passkey enrollment (0x03; 56 bytes).
+// The fragment is never sent to a server; parsing here only checks lengths and tags.
+const QR_CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+let fragmentInvite = null;
+function parseFragmentInvite(hash) {
+  const s = String(hash || "").replace(/^#/, "");
+  if (!s) return null;
+  const raw = unb64u(s);
+  if (raw.length === 65 && (raw[0] === 1 || raw[0] === 2)) {
+    return { type: raw[0] === 1 ? "qr" : "link", tag: raw[0], projectID: hex(raw.slice(1, 17)),
+      secret: b64(raw.slice(17, 33)), ownerKey: b64(raw.slice(33, 65)) };
+  }
+  if (raw.length === 56 && raw[0] === 3) {
+    let v = 0n;
+    for (const b of raw.slice(49, 56)) v = (v << 8n) | BigInt(b);
+    if (v >> 50n) throw new Error("the enrollment code has its high bits set");
+    let code = "";
+    for (let i = 9; i >= 0; i--) code += QR_CROCK[Number((v >> BigInt(i * 5)) & 31n)];
+    return { type: "enroll", tag: 3, ownerID: hex(raw.slice(1, 17)), projectID: hex(raw.slice(17, 33)),
+      accountID: hex(raw.slice(33, 49)), code };
+  }
+  throw new Error("this invite link is damaged");
+}
+function wipeFragment() {
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+}
+try {
+  fragmentInvite = parseFragmentInvite(location.hash);
+  if (fragmentInvite) wipeFragment();
+} catch (e) {
+  fragmentInvite = { type: "bad", error: String(e && e.message || e) };
+  wipeFragment();
+}
+addEventListener("hashchange", () => {
+  try {
+    const f = parseFragmentInvite(location.hash);
+    if (f) { fragmentInvite = f; wipeFragment(); maybeRouteFragment(); }
+  } catch (e) {
+    fragmentInvite = { type: "bad", error: String(e && e.message || e) };
+    wipeFragment();
+    note("This invite link is damaged. Ask for a new one.", true);
+  }
+});
+addEventListener("pageshow", () => {
+  if (location.hash) {
+    try { const f = parseFragmentInvite(location.hash); if (f) { fragmentInvite = f; wipeFragment(); maybeRouteFragment(); } } catch {}
+  }
+});
 const bindMessage = (role, owner, guest, project, ownFP, peerFP, peerNonce) =>
   join("dash-bind-v2", role, owner, guest, project, ownFP, peerFP, peerNonce);
 const spentMessage = (owner, guest, project, hash) => join("dash-spent-v2", owner, guest, project, hash);
@@ -388,6 +439,194 @@ async function rememberBoard(x) {
   await dbPut("kv", "acceptedBoards", accepted);
 }
 
+// ---------------------------------------------------------------- QR / one-time-link invites
+// A QR/link invite is not a BB1 code: its secret S is per invite and single use, and the
+// reply is the ordinary sealed board invite. Pending invites live in IndexedDB until they
+// are spent, cancelled or expire (10 minutes). The fragment that made one is already wiped
+// (top of this file); nothing here is written to a URL or a log.
+const QR_TTL_MS = 10 * 60 * 1000;
+let qrPending = [], pendingEnroll = null;
+
+async function loadQrInvites() {
+  qrPending = ((await dbGet("kv", "qrInvites")) || []).filter(p => p && p.inviteID &&
+    p.expires > Date.now() && p.state !== "done");
+  return qrPending;
+}
+async function saveQrInvites() { await dbPut("kv", "qrInvites", qrPending); }
+function qrFind(id) { return qrPending.find(p => p.inviteID === id) || null; }
+async function qrInviteID(secretB64) {
+  return hex((await sha256(concat(enc.encode("dash-guest-qr-id-v1\n"), unb64(secretB64)))).slice(0, 16));
+}
+async function qrSealClaim(secretB64, aad, plain, nonceB64) {
+  const raw = unb64(secretB64);
+  const hk = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveBits"]);
+  const key = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("dash-guest-qr-v1"), info: enc.encode("claim") }, hk, 256));
+  const ck = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
+  const nonce = unb64(nonceB64);
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, additionalData: enc.encode(aad), tagLength: 128 }, ck, enc.encode(JSON.stringify(plain))));
+  return b64(concat(nonce, ct));
+}
+function maybeRouteFragment() {
+  if (!fragmentInvite) return;
+  if (fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; return; }
+  if (!session || !device) return;  // the welcome runs first; home() calls this again
+  const f = fragmentInvite; fragmentInvite = null;
+  routeFragment(f).catch(e => note(say(e.code || "network"), true));
+}
+async function routeFragment(f) {
+  if (f.type === "enroll") return handleEnroll(f);
+  return handleGuestQR(f);
+}
+async function handleGuestQR(f) {
+  const ownerID = await accountID("ed25519", f.ownerKey);
+  const pin = await dbGet("pins", pinKey(ownerID));
+  if (pin && pin.key !== f.ownerKey) { note(say("key-changed", pin.ownerName || ""), true); return; }
+  const key = ownerID + "/" + f.projectID;
+  const a = accepted[key];
+  if (a) {
+    const b = boards.get(key) || new Board({ owner_id: ownerID, project_id: f.projectID, shared: true, twice: false,
+      seal: { owner_id: ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } });
+    show(b); if (!b.ch || b.ch.over) b.reconnect(true);
+    note(`You are already a guest of ${a.project}.`, false);
+    return;
+  }
+  const id = await qrInviteID(f.secret);
+  let p = qrFind(id);
+  if (!p) {
+    p = { inviteID: id, mode: f.type, ownerID, projectID: f.projectID, ownerKey: f.ownerKey,
+      secret: f.secret, created: Date.now(), expires: Date.now() + QR_TTL_MS, state: "asking", sentAt: 0 };
+    qrPending.push(p);
+    await saveQrInvites();
+  }
+  if (!p.reply) note("A board invite is waiting. Asking to join…", false);
+  renderBoards();
+  await qrSendClaim(id);
+}
+async function qrSendClaim(id) {
+  const p = qrFind(id);
+  if (!p || !session || !device || (p.state !== "asking" && p.state !== "asked")) return;
+  if (!validLabel(name)) { note("Pick a name without control characters before joining.", true); return; }
+  if (p.sentAt && Date.now() - p.sentAt < 20000) return;
+  p.sentAt = Date.now();
+  try {
+    const nonce = b64(crypto.getRandomValues(new Uint8Array(12)));
+    const msg = join("dash-guest-qr-claim-v1", p.mode, p.ownerID, p.projectID, p.inviteID,
+      session.id, device.alg, device.key, name, device.label);
+    const sig = await sign(device, msg);
+    const plain = { v: 1, mode: p.mode, owner_id: p.ownerID, project_id: p.projectID, invite_id: p.inviteID,
+      guest_id: session.id, alg: device.alg, key: device.key, name, label: device.label, nonce, sig };
+    const aad = join("dash-guest-qr-v1\nclaim", p.mode, p.ownerID, p.projectID, p.inviteID, session.id);
+    const blob = await qrSealClaim(p.secret, aad, plain, nonce);
+    await rv("POST", "/v2/invites", { owner_id: session.id, project_id: p.inviteID, guest_id: p.ownerID, blob });
+    p.state = "asked"; p.error = "";
+  } catch (e) {
+    p.error = e.code || "network";
+    note("Can't ask to join yet: " + say(p.error), false);
+  }
+  await saveQrInvites();
+  renderBoards();
+}
+async function qrTakeReply(p, inv, seal) {
+  const pin = await dbGet("pins", pinKey(p.ownerID));
+  if (pin && pin.key !== seal.owner_key) {
+    note(say("key-changed", pin.ownerName || seal.owner_name), true);
+    p.state = "done"; await saveQrInvites(); renderBoards(); return;
+  }
+  if (pin) { await qrAccept(p, inv, seal); return; }
+  const pins = (await dbAll("pins")).filter(x => x.ownerID);
+  const other = pins.find(x => x.ownerName && x.ownerName.toLowerCase() === seal.owner_name.toLowerCase());
+  p.reply = { invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal };
+  p.code12 = await safetyCode(seal.owner_key, device.alg, device.key);
+  p.warn = other ? `This is a different “${seal.owner_name}” than the one you already have. Compare the digits before opening.` : "";
+  p.state = "confirm";
+  await saveQrInvites();
+  renderBoards();
+}
+async function qrAccept(p, inv0, seal0) {
+  const inv = inv0 || (p.reply && p.reply.invite), seal = seal0 || (p.reply && p.reply.seal);
+  if (!inv || !seal) return;
+  try {
+    await rv("POST", "/v2/invites/accept", { owner_id: inv.owner_id, project_id: inv.project_id });
+    await pinOwner(seal);
+    await rememberBoard({ invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal, shared: false, twice: false });
+    qrPending = qrPending.filter(x => x !== p);
+    await saveQrInvites();
+    openBoard({ owner_id: inv.owner_id, project_id: inv.project_id, seal, shared: false, twice: false });
+    note("");
+  } catch (e) { note(say(e.code || "network", seal.owner_name), true); }
+  renderBoards();
+}
+async function qrForget(p) {
+  qrPending = qrPending.filter(x => x !== p);
+  await saveQrInvites();
+  if (session) {
+    try { await rv("POST", "/v2/invites/remove", { owner_id: session.id, project_id: p.inviteID, guest_id: p.ownerID }); } catch {}
+    if (p.reply) try { await rv("POST", "/v2/invites/remove", { owner_id: p.reply.invite.owner_id, project_id: p.reply.invite.project_id, guest_id: session.id }); } catch {}
+  }
+  note("Withdrawn.", false);
+  renderBoards();
+}
+function qrNoteSignal(m) {
+  if (m.type !== "routing-removed") return;
+  const p = qrPending.find(x => x.inviteID === m.project_id);
+  if (p && p.state !== "replied") p.removedAt = p.removedAt || Date.now();
+}
+async function qrTick() {
+  if (!session) return;
+  let changed = false;
+  for (const p of [...qrPending]) {
+    if (p.removedAt && Date.now() - p.removedAt > 15000) {
+      qrPending = qrPending.filter(x => x !== p); changed = true;
+      note("That invite ended, or someone else used it.", false); continue;
+    }
+    if (p.expires && Date.now() > p.expires) {
+      qrPending = qrPending.filter(x => x !== p); changed = true;
+      note("That invite expired. Ask for a new one.", false); continue;
+    }
+    if (p.state === "confirm") continue;
+    if ((p.state === "asking" || p.state === "asked") && (!p.sentAt || Date.now() - p.sentAt > 25000)) qrSendClaim(p.inviteID);
+  }
+  if (changed) { await saveQrInvites(); renderBoards(); }
+}
+// The reply is the ordinary sealed board invite, opened with the pending invite's S. This
+// runs before the BB1 code/spent loops, so a QR reply never spends or rotates a BB1 code.
+async function qrHandleReceived(received) {
+  const keys = new Set();
+  if (!session || !device) return keys;
+  for (const inv of received || []) {
+    if (inv.state !== "pending") continue;
+    const p = qrPending.find(x => x.ownerID === inv.owner_id && x.projectID === inv.project_id &&
+      (x.state === "asking" || x.state === "asked"));
+    if (!p) continue;
+    const seal = await openInvite(unb64(p.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+    if (!seal) continue;
+    keys.add(inv.owner_id + "/" + inv.project_id);
+    p.state = "replied"; p.sentAt = 0; p.removedAt = 0;
+    await saveQrInvites();
+    await qrTakeReply(p, inv, seal);
+  }
+  return keys;
+}
+async function handleEnroll(f) {
+  if (!session || !device) { note("Sign in on the leased device to add this passkey.", true); return; }
+  if (session.id !== f.accountID) { note("This passkey link is for another device. Open it on the leased device.", true); return; }
+  const key = f.ownerID + "/" + f.projectID, a = accepted[key];
+  if (!a) { note("This browser isn't a guest of that board, so it can't add the passkey.", true); return; }
+  const b = boards.get(key) || openBoard({ owner_id: f.ownerID, project_id: f.projectID, shared: true, twice: false,
+    seal: { owner_id: f.ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } }, true);
+  pendingEnroll = { key, code: f.code };
+  b.sendEnroll();
+  note("Opening the board to add your passkey…", false);
+  setTimeout(() => {
+    if (pendingEnroll && pendingEnroll.key === key) {
+      pendingEnroll = null;
+      note(`Add a passkey under Owner setup; the code is ${f.code}.`, false);
+    }
+  }, 8000);
+}
+
 // ---------------------------------------------------------------- the rendezvous
 class Failure extends Error { constructor(code, rv) { super(code); this.code = code; this.rv = rv; } }
 async function refreshSession() {
@@ -435,7 +674,7 @@ function socket() {
     s.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
       if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); }
-      else if (m.type === "invite" || m.type === "routing-removed") showInvites();
+      else if (m.type === "invite" || m.type === "routing-removed") { qrNoteSignal(m); showInvites(); }
       else if (m.type === "offer-sent" && offers.has(m.id)) offers.get(m.id).ok(m.call);
       else if (m.type === "offer-sent" && late.delete(m.id)) s.send(JSON.stringify({ type: "bye", call: m.call, reason: "hangup" }));
       else if (m.type === "error" && offers.has(m.id)) offers.get(m.id).no(new Failure(m.code, true));
@@ -899,9 +1138,15 @@ class Board {
     e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: name, html: this.html }, "*", [mc.port2]);
   }
   tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
+  sendEnroll() {
+    if (!this.port || !this.band || !pendingEnroll || pendingEnroll.key !== this.key) return;
+    const code = pendingEnroll.code;
+    pendingEnroll = null;
+    this.port.postMessage({ v: 1, t: "enroll", code });
+  }
   fromPage(d) {
     const port = this.port, ch = this.ch;
-    if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); return this.tell(); }
+    if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); this.tell(); this.sendEnroll(); return; }
     if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
@@ -1043,6 +1288,7 @@ async function showInvites() {
   let j; try { j = await rv("GET", "/v2/invites"); } catch (e) { return note(say(e.code)); }
   if (n !== invSeq || !session) return;
   accepted = (await dbGet("kv", "acceptedBoards")) || {};
+  const qrKeys = await qrHandleReceived(j.received || []);
   const acceptedNow = (j.received || []).filter(i => i.state === "accepted");
   let changed = false;
   for (const k of Object.keys(accepted)) if (!acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
@@ -1052,6 +1298,7 @@ async function showInvites() {
   const out = [];
   for (const inv of j.received || []) {
     if (inv.state !== "pending") continue;
+    if (qrKeys.has(inv.owner_id + "/" + inv.project_id)) continue;
     let hit = null;
     const s = await openInvite(unb64(activeCode.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
     if (s) hit = { seal: s, secret: activeCode.secret, active: true, shared: activeCode.shared, spent: null };
@@ -1149,8 +1396,24 @@ function inviteCard(x) {
     x.requiresCompare ? h("div", { className: "cmp" }, h("p", { className: "small hint" }, `Compare this code with ${x.seal.owner_name} before accepting:`), h("div", { className: "code" }, x.code || "")) : null,
     h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => acceptInvite(x) }, "Accept"), h("button", { onclick: () => declineInvite(x) }, "Decline")));
 }
+function qrCard(p) {
+  const s = p.reply && p.reply.seal;
+  if (!s) return null;
+  return h("div", { className: "inv" + (p.warn ? " flag" : "") },
+    h("div", { className: "bname" }, s.project_name),
+    h("div", { className: "bline" }, s.owner_name + (p.mode === "qr" ? " · you scanned this in person" : " · let you in")),
+    p.warn ? h("div", { className: "flagline" }, p.warn) : null,
+    h("div", { className: "cmp" }, h("p", { className: "small hint" }, p.mode === "qr"
+      ? `You scanned this from ${s.owner_name}'s screen in person? Check these digits with them:`
+      : `The owner let you in. Compare these digits with ${s.owner_name}:`),
+      h("div", { className: "code" }, group(p.code12 || "", 4))),
+    h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => qrAccept(p) },
+      p.mode === "qr" ? "Open board" : "Accept"), h("button", { onclick: () => qrForget(p) }, "Not now")));
+}
 function renderBoards() {
   if (!session) return;
+  const qrRows = qrPending.filter(p => p.state !== "done");
+  const qrCards = qrRows.filter(p => p.state === "confirm" && p.reply).map(qrCard).filter(Boolean);
   const rows = new Map();
   for (const [k, a] of Object.entries(accepted)) rows.set(k, { ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project, accepted: true });
   for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, local: true });
@@ -1172,17 +1435,23 @@ function renderBoards() {
     const b = boards.get(i.ownerID + "/" + i.projectID), cur = !!b && b === current;
     return h("li", { className: cur ? "current" : "" }, h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i.ownerID, i.projectID) },
       icon("board"), h("span", { className: "bname" }, i.project), line(i.owner, i.project, b)));
-  }), ...(rows.size || invites.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
+  }), ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, icon("board"),
+    h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
+    h("span", { className: "bline" }, p.state === "confirm" ? "ready to open" : "asking to join…")))),
+    ...(rows.size || invites.length || qrRows.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
   $("#elist").replaceChildren(...[...rows.values()].map(i => h("li", {}, h("button", { className: "brow", onclick: pick(i.ownerID, i.projectID) },
     h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i.owner, i.project, boards.get(i.ownerID + "/" + i.projectID)), icon("chev")))),
+    ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, h("span", { className: "tile" }, icon("board")),
+      h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
+      h("span", { className: "bline" }, p.state === "confirm" ? "compare the digits" : "asking to join…")))),
     ...invites.map(x => h("li", {}, inviteCard(x))),
-    ...(rows.size || invites.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
+    ...(rows.size || invites.length || qrRows.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
   $("#eline").textContent = `Signed in as ${name} · Sign out is in ☰`;
   const cur = current;
   $("#thisboard").hidden = !cur;
   $("#leaveIt").hidden = !cur;
-  $("#invites-h").hidden = !invites.length;
-  $("#invites").replaceChildren(...invites.map(inviteCard));
+  $("#invites-h").hidden = !(invites.length || qrCards.length);
+  $("#invites").replaceChildren(...qrCards, ...invites.map(inviteCard));
   $("#homeCode").replaceChildren(codeCard());
   const dlg = $("#codeDialogCard"); if (dlg) dlg.replaceChildren(codeCard());
   renderCode().catch(() => {});
@@ -1255,6 +1524,7 @@ function signedOut() {
   queue.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
   boards.clear(); session = null; invites = []; current = null;
+  qrPending = []; pendingEnroll = null; dbDel("kv", "qrInvites");
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
   if (s) s.close();
   dbDel("kv", "session");
@@ -1284,6 +1554,7 @@ async function home() {
   $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
   await loadDevice();
   accepted = (await dbGet("kv", "acceptedBoards")) || {};
+  await loadQrInvites();
   $("#device-id").textContent = shortID(device.id); $("#deviceLine").textContent = device.label;
   ownersCount();
   $("#label").value = device.label;
@@ -1303,6 +1574,7 @@ async function home() {
   }
   show(current || [...boards.values()][0] || null);
   if (!current) { $("#empty").hidden = false; $("#homeCode").replaceChildren(codeCard()); renderCode(); }
+  maybeRouteFragment();
 }
 async function saveLabel() {
   const v = $("#label").value.trim();
@@ -1426,6 +1698,10 @@ async function start() {
   if (session) {
     try { if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) { await loadDevice(); await refreshSession(); } } catch { session = null; }
   }
+  if (fragmentInvite && fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; }
+  else if (fragmentInvite && !session) note("A board invite is waiting. Pick a name to join.", false);
+  setInterval(() => qrTick().catch(() => {}), 15000);
+  addEventListener("online", () => { qrTick().catch(() => {}); });
   if (session) home().catch(e => { session = null; showWelcome(); note(say(e.code || "network"), true); });
   else { $("#account").hidden = false; showWelcome(); }
 }

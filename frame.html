@@ -22,6 +22,8 @@
       const r = m.data;
       // the loader's word on the look and its rail, once the page said it draws its band
       if (r && r.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: r.look, rail: !!r.rail } }));
+      // a passkey enrollment QR was scanned: hand the one-time code to the board's dialog
+      if (r && r.t === "enroll" && typeof r.code === "string") return dispatchEvent(new CustomEvent("dash-enroll", { detail: { code: r.code } }));
       // the owner ceremony's result: a credential, or why there isn't one
       if (r && r.t === "owner-result") {
         const w = ownerWaiting.get(r.id);
