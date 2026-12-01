@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src 'self'; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src data:; manifest-src 'self'; worker-src 'self'; frame-src 'self'; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
@@ -8,7 +8,7 @@
 <title>Bashboard loader</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="loader.css" integrity="sha256-gQEFHDleiyuKZSQEBLgkX9cZEWWFjeOrGJLvs/9Qef0=">
+<link rel="stylesheet" href="loader.css" integrity="sha256-4/zu7z2lR0agADke7fxjrmHt9N2ToYNr4TcQtuv1grk=">
 </head><body>
 <svg class="defs" aria-hidden="true"><defs>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h7"/></symbol>
@@ -24,10 +24,10 @@
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6"/></symbol>
 </defs></svg>
 <header id="bar"><button type="button" id="menu" class="round" aria-controls="pane" aria-expanded="false" aria-label="Your boards and settings" title="Your boards and settings"><span class="for-phone"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-menu"/></svg></span><span class="for-laptop"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sidebar"/></svg></span></button>
-  <b id="title">Bashboard</b><span class="line" hidden title="The line to the rendezvous dropped: reconnecting. Open boards keep working.">reconnecting…</span></header>
+  <b id="title"><span class="brand" aria-label="Bashboard"><span class="br" aria-hidden="true">[</span><span class="a">bash</span><span class="co" aria-hidden="true">:</span><span class="b">board</span><span class="br" aria-hidden="true">]</span><span class="cur" aria-hidden="true"></span></span></b><span class="line" hidden title="The line to the rendezvous dropped: reconnecting. Open boards keep working.">reconnecting…</span></header>
 <div id="shade" hidden></div>
 <aside id="pane" aria-label="Your boards and settings">
-  <div class="phead"><div class="who"><b>Bashboard</b><span class="sub">signed in as <span id="who"></span></span><span class="line" hidden title="The line to the rendezvous dropped: reconnecting. Open boards keep working.">reconnecting…</span></div>
+  <div class="phead"><div class="who"><span class="brand" aria-label="Bashboard"><span class="br" aria-hidden="true">[</span><span class="a">bash</span><span class="co" aria-hidden="true">:</span><span class="b">board</span><span class="br" aria-hidden="true">]</span><span class="cur" aria-hidden="true"></span></span><span class="sub">signed in as <span id="who"></span></span><span class="line" hidden title="The line to the rendezvous dropped: reconnecting. Open boards keep working.">reconnecting…</span></div>
     <button type="button" id="fold" class="round flat" aria-controls="pane" aria-expanded="true" aria-label="Fold this pane" title="Fold this pane"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
     <button type="button" id="paneClose" class="round flat" aria-label="Close" title="Close (Esc)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div>
   <section class="group" id="yours"><h5>Your boards</h5><ul id="blist"></ul>
@@ -65,7 +65,7 @@
 <main id="app">
   <p id="note" hidden></p>
   <section id="account" hidden>
-    <h1>Bashboard</h1>
+    <h1><span class="brand" aria-label="Bashboard"><span class="br" aria-hidden="true">[</span><span class="a">bash</span><span class="co" aria-hidden="true">:</span><span class="b">board</span><span class="br" aria-hidden="true">]</span><span class="cur" aria-hidden="true"></span></span></h1>
     <p class="lead">Boards people share with you open here. No account, no password: this browser makes its own key.</p>
     <label>What should people call you? <input id="name" maxlength="24" autocomplete="nickname" spellcheck="false" required></label>
     <p class="hint small">Only this browser keeps it. It goes in your code, so whoever you send it to sees who it's from. They can change it on their side.</p>
@@ -79,5 +79,5 @@
 </main>
 <dialog id="codeDialog"><div class="dialogbar"><h2>Your invite code</h2><button type="button" id="codeClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="codeDialogCard"></div></dialog>
 <dialog id="ownerDialog"><div class="dialogbar"><h2 id="ownerTitle">Confirm it's you</h2><button type="button" id="ownerClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div class="more" id="ownerBody"></div><div class="owner-actions"><button type="button" id="ownerCancel">Cancel</button><button type="button" class="pill primary" id="ownerGo">Use passkey</button></div></dialog>
-<script src="loader.js" integrity="sha256-aiKkvLEXAvjSfJKVAc8sSeajWPMMKULa/Uc3ECGktbg="></script>
+<script src="loader.js" integrity="sha256-99PrbRh31gACj/5+xf+eIwjpUi/hMsN53yHyUicf4jw="></script>
 </body></html>

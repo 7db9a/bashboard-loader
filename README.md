@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.3.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -17,7 +17,7 @@ other site. It is small on purpose, so that you can read all of it:
 | `frame.html` | The frame a board runs in (about 45 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
-| `test/` | A self-test page: the v2 worked examples of the protocol, run against `loader.js` |
+| `test/` | A self-test page: the v3 worked examples of the protocol, run against `loader.js` |
 
 ## What you see
 
@@ -149,15 +149,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `c0b400a16ca655d48e16409093fc6ef2fb0e1faa4bbfb4233e3456f436699699` |
-| `loader.js` | `6a22a4bcb11702f8d27c929501cf2c49e6a358f30c2942dafd47371021a4b5b8` |
-| `loader.css` | `8101051c395e8b2b8a65240404b8245fd7191165858de3ab1892efb3ff5079fd` |
+| `index.html` | `3921233adf7c62ed614e91ec5490feee9c49fb92186ab4af75043fa802541131` |
+| `loader.js` | `f7d3eb6d1877d600028ffe7ec5ff9e2308e9522fe132c379df21f252271fe23c` |
+| `loader.css` | `e3fceeef3da54746a000391eedfc63ae61edf4dd93a1836be13710b6ebf582b9` |
 | `frame.html` | `0cf8e0067165c1ed214fb078d9e58a61a6f8e492d71e961645f04856f20d458a` |
-| `sw.js` | `4e1bb95bbda9108f1d053ae397332102bfe8dc95b8d830369d52878baedd3a1c` |
-| `manifest.webmanifest` | `6e6e8d4f57d7c3163faa123f96da5922ce84773700f07b9da22f7dd3f5fa441a` |
-| `icon.svg` | `97aec55443ae61e87e53edc466502667d5c2da80f1ec5c86ded2caa765dc5b6e` |
+| `sw.js` | `aa0c2880eacf45ab4338d32291173549d93cbfb898d70c668ed0ab6694b28659` |
+| `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
+| `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
-| `test/test.js` | `377e9d6a133524a20aa644f8634a32c8ecc90f495d2ce54facaaf98320b22388` |
+| `test/test.js` | `fad7643249a445b07ce5310f9b741fbab0c016847c330f860d20accc8b07aaee` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -200,7 +200,7 @@ what the sandbox guarantees is that it can't reach yours, or another owner's.
 ## The loader and the board: the frame protocol (v1)
 
 A board finds `window.DASH_LOADER` when it runs inside the loader (the frame protocol is
-still v1; the guest channel behind it is v2):
+still v1; the guest channel behind it is v3):
 
 ```js
 DASH_LOADER = { v: 1, ownerName: "ann", project: "demo", user: "bo",
@@ -288,7 +288,7 @@ the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
   The owner's machine sees the same code; the owner confirms on its side. The `code` in a
   `pending` frame is never trusted or shown.
 - **Pins.** Per `owner_id`, the key in the sealed invite is pinned when you accept. Every
-  connection must prove that key over the DTLS fingerprints (`dash-bind-v2`); a different
+  connection must prove that key over the DTLS fingerprints (`bashboard-bind-v3`); a different
   key is the loud **Stop: key changed** alarm. A different `owner_id` with the same name
   is not merged: it needs the 12 digits.
 - **Replacing a pin.** If an owner tells you, in person or by phone, that they set up
@@ -304,13 +304,13 @@ one of yours vouches for it. On the **new** device, open **Your invite code** (u
 device) and copy the `BB1` code it shows. On a device the owner already knows, with a board
 open, paste it under **This browser → Add a device**. The loader fetches the new device's
 key, checks it hashes to the code's id, and tells every owner's machine you have a board
-with over a `dash-device-v2` signature. Each owner's machine seals a `via: "vouch"` invite
+with over a `bashboard-device-v3` signature. Each owner's machine seals a `via: "vouch"` invite
 for the new device; it shows **added by your <device>** and opens without the 12 digits if
 the code was scanned in person, or with them if it was copied or sent. An owner whose
 machine is asleep is remembered and retried when you next open that board.
 
 The new device's own code is the same `BB1` code; the old device decodes it, not a
-username. The wire messages are in the dashboard's `link/PROTOCOL.md` v2.
+username. The wire messages are in the dashboard's `link/PROTOCOL.md` v3.
 
 ## Offline
 
@@ -331,7 +331,7 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 ## Testing it
 
 - **The self-test:** open `/test/` (here, or a local copy served over http on
-  `127.0.0.1`). It runs `loader.js`'s own functions against the v2 worked examples (account
+  `127.0.0.1`). It runs `loader.js`'s own functions against the v3 worked examples (account
   ids, the `BB1` codes, the code hash, the sealed blob and its AAD, the 12-digit codes,
   the spent and bind signatures, the add-device signature, and the P-256 vector), plus
   code rejections, wrong-secret/wrong-id seals, the anti-downgrade and single-use

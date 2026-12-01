@@ -1,12 +1,16 @@
-// The Bashboard loader, version 2: a guest's key is her account, an invite is a code she
+// The Bashboard loader, version 3: a guest's key is her account, an invite is a code she
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
 const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8;
+// One of five accent palettes, picked per page load and never persisted: the brackets and
+// cursor of the [bash:board] wordmark.
+document.documentElement.dataset.brand = ["blue", "green", "amber", "teal", "violet"][Math.floor(Math.random() * 5)];
+const BRAND_HTML = '<span class="brand" aria-label="Bashboard"><span class="br" aria-hidden="true">[</span><span class="a">bash</span><span class="co" aria-hidden="true">:</span><span class="b">board</span><span class="br" aria-hidden="true">]</span><span class="cur" aria-hidden="true"></span></span>';
 
 // ---------------------------------------------------------------- bytes and crypto
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
@@ -104,12 +108,12 @@ addEventListener("pageshow", () => {
   }
 });
 const bindMessage = (role, owner, guest, project, ownFP, peerFP, peerNonce) =>
-  join("dash-bind-v2", role, owner, guest, project, ownFP, peerFP, peerNonce);
-const spentMessage = (owner, guest, project, hash) => join("dash-spent-v2", owner, guest, project, hash);
+  join("bashboard-bind-v3", role, owner, guest, project, ownFP, peerFP, peerNonce);
+const spentMessage = (owner, guest, project, hash) => join("bashboard-spent-v3", owner, guest, project, hash);
 const deviceMessage = (ownerNonce, owner, oldGuest, alg, key, label, hash) =>
-  join("dash-device-v2", ownerNonce, owner, oldGuest, alg, key, label, hash);
+  join("bashboard-device-v3", ownerNonce, owner, oldGuest, alg, key, label, hash);
 async function safetyCode(ownerKey, alg, key) {
-  const d = await sha256(join("dash-safety-v2", ownerKey, alg, key));
+  const d = await sha256(join("bashboard-safety-v3", ownerKey, alg, key));
   return (BigInt("0x" + hex(d.slice(0, 8))) % 1000000000000n).toString().padStart(12, "0");
 }
 const ownerFingerprint = async key => group(hex((await sha256(unb64(key))).slice(0, 16)), 4);
@@ -164,7 +168,7 @@ function truncateName(name) {
 async function encodeCode(guestID, secret, name) {
   const nb = truncateName(name);
   const payload = concat(hexBytes(guestID), secret, Uint8Array.of(nb.length), nb);
-  const sum = (await sha256(concat(enc.encode("dash-code-check-v2\n"), payload))).slice(0, 2);
+  const sum = (await sha256(concat(enc.encode("bashboard-code-check-v3\n"), payload))).slice(0, 2);
   return "BB1-" + base32(concat(payload, sum)).match(/.{1,4}/g).join("-");
 }
 async function decodeCode(text) {
@@ -176,13 +180,13 @@ async function decodeCode(text) {
   if (nameLen > 24) throw new Error("name too long");
   if (raw.length !== 16 + 16 + 1 + nameLen + 2) throw new Error("bad code length");
   const payload = raw.slice(0, raw.length - 2);
-  const sum = (await sha256(concat(enc.encode("dash-code-check-v2\n"), payload))).slice(0, 2);
+  const sum = (await sha256(concat(enc.encode("bashboard-code-check-v3\n"), payload))).slice(0, 2);
   if (raw[raw.length - 2] !== sum[0] || raw[raw.length - 1] !== sum[1]) throw new Error("checksum");
   let name; try { name = dec.decode(payload.slice(33)); } catch { throw new Error("bad name"); }
   for (const ch of name) { const c = ch.codePointAt(0); if (c < 0x20 || c === 0x7f || (c >= 0x80 && c < 0xa0)) throw new Error("bad name"); }
   return { guestID: hex(payload.slice(0, 16)), secret: payload.slice(16, 32), name };
 }
-const codeHash = async secret => hex(await sha256(concat(enc.encode("dash-code-hash-v2\n"), secret)));
+const codeHash = async secret => hex(await sha256(concat(enc.encode("bashboard-code-hash-v3\n"), secret)));
 
 // Whether a board needs the 12-digit comparison before it may be accepted. The code was
 // copied or sent (shared), so even a qr or vouch invite must be compared: a downgrade
@@ -203,7 +207,7 @@ function spentDecision({ vouch, shared, via, exactReplay, first, twice }) {
 
 // ---------------------------------------------------------------- the sealed invite
 async function inviteAAD(guestID, ownerID, projectID) {
-  const label = enc.encode("dash-invite-seal-v2\n");
+  const label = enc.encode("bashboard-invite-seal-v3\n");
   return concat(label, Uint8Array.of(1), hexBytes(guestID), hexBytes(ownerID), hexBytes(projectID));
 }
 function hexBytes(s) {
@@ -213,13 +217,13 @@ function hexBytes(s) {
 async function sealKey(secret) {
   const k = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveBits"]);
   return new Uint8Array(await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: enc.encode("dash-invite-seal-v2"), info: enc.encode("dash-invite-seal-v2") },
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("bashboard-invite-seal-v3"), info: enc.encode("bashboard-invite-seal-v3") },
     k, 256));
 }
 async function sealInvite(secret, seal, nonce) {
   nonce = nonce || crypto.getRandomValues(new Uint8Array(12));
   const aad = await inviteAAD(seal.guestID, seal.ownerID, seal.projectID);
-  const plain = { v: 2, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
+  const plain = { v: 3, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
     project_id: seal.projectID, project_name: seal.projectName, nonce: seal.nonce, via: seal.via };
   if (seal.vouchFrom) plain.vouch_from = seal.vouchFrom;
   const k = await crypto.subtle.importKey("raw", await sealKey(secret), "AES-GCM", false, ["encrypt"]);
@@ -234,7 +238,7 @@ async function openInvite(secret, blob, guestID, ownerID, projectID) {
     const k = await crypto.subtle.importKey("raw", await sealKey(secret), "AES-GCM", false, ["decrypt"]);
     const plain = dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: aad, tagLength: 128 }, k, raw.slice(12))));
     const s = JSON.parse(plain);
-    if (!s || s.v !== 2 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
+    if (!s || s.v !== 3 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
     if (typeof s.owner_key !== "string" || await accountID("ed25519", s.owner_key) !== ownerID) return null;
     if (typeof s.owner_name !== "string" || !s.owner_name || typeof s.project_name !== "string" || !s.project_name) return null;
     if (typeof s.nonce !== "string" || unb64(s.nonce).length !== 16) return null;
@@ -455,13 +459,13 @@ async function loadQrInvites() {
 async function saveQrInvites() { await dbPut("kv", "qrInvites", qrPending); }
 function qrFind(id) { return qrPending.find(p => p.inviteID === id) || null; }
 async function qrInviteID(secretB64) {
-  return hex((await sha256(concat(enc.encode("dash-guest-qr-id-v1\n"), unb64(secretB64)))).slice(0, 16));
+  return hex((await sha256(concat(enc.encode("bashboard-guest-qr-id-v3\n"), unb64(secretB64)))).slice(0, 16));
 }
 async function qrSealClaim(secretB64, aad, plain, nonceB64) {
   const raw = unb64(secretB64);
   const hk = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveBits"]);
   const key = new Uint8Array(await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt: enc.encode("dash-guest-qr-v1"), info: enc.encode("claim") }, hk, 256));
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("bashboard-guest-qr-v3"), info: enc.encode("claim") }, hk, 256));
   const ck = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
   const nonce = unb64(nonceB64);
   const ct = new Uint8Array(await crypto.subtle.encrypt(
@@ -517,12 +521,12 @@ async function qrSendClaim(id) {
   p.sentAt = Date.now();
   try {
     const nonce = b64(crypto.getRandomValues(new Uint8Array(12)));
-    const msg = join("dash-guest-qr-claim-v1", p.mode, p.ownerID, p.projectID, p.inviteID,
+    const msg = join("bashboard-guest-qr-claim-v3", p.mode, p.ownerID, p.projectID, p.inviteID,
       session.id, device.alg, device.key, name, device.label);
     const sig = await sign(device, msg);
     const plain = { v: 1, mode: p.mode, owner_id: p.ownerID, project_id: p.projectID, invite_id: p.inviteID,
       guest_id: session.id, alg: device.alg, key: device.key, name, label: device.label, nonce, sig };
-    const aad = join("dash-guest-qr-v1\nclaim", p.mode, p.ownerID, p.projectID, p.inviteID, session.id);
+    const aad = join("bashboard-guest-qr-v3\nclaim", p.mode, p.ownerID, p.projectID, p.inviteID, session.id);
     const blob = await qrSealClaim(p.secret, aad, plain, nonce);
     await rv("POST", "/v2/invites", { owner_id: session.id, project_id: p.inviteID, guest_id: p.ownerID, blob });
     p.state = "asked"; p.error = "";
@@ -647,7 +651,7 @@ async function refreshSession() {
   const ch = await fetch(DASH + "/v2/auth/challenge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: session.id }), credentials: "omit", cache: "no-store" });
   const j = await ch.json().catch(() => ({}));
   if (!ch.ok || !j.challenge) throw new Failure(j.error || "network");
-  const sig = await sign(device, join("dash-signin-v2", session.id, j.challenge));
+  const sig = await sign(device, join("bashboard-signin-v3", session.id, j.challenge));
   const r = await fetch(DASH + "/v2/auth", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", cache: "no-store",
     body: JSON.stringify({ id: session.id, alg: device.alg, key: device.key, challenge: j.challenge, sig }) });
   const out = await r.json().catch(() => ({}));
@@ -726,7 +730,7 @@ class Channel {
     const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
     if (this.over) return;
     const pc = this.pc = new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert] });
-    const dc = this.dc = pc.createDataChannel("dash-v2");
+    const dc = this.dc = pc.createDataChannel("bashboard-v3");
     this.nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
     pc.onicecandidate = e => this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
     pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
@@ -773,7 +777,7 @@ class Channel {
     } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
   }
   send(f) { if (this.dc && this.dc.readyState === "open") this.dc.send(typeof f === "string" ? f : JSON.stringify(f)); }
-  hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 2, nonce: this.nonce }); } }
+  hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 3, nonce: this.nonce }); } }
   async frame(data) {
     if (this.over) return;
     let f = null;
@@ -782,7 +786,7 @@ class Channel {
     const { ownerID, projectID } = this.board;
     if (f.t === "hello") {
       if (this.ownerNonce) return this.end("bad-frame", true);
-      if (f.v !== 2) return this.end("version", true);
+      if (f.v !== 3) return this.end("version", true);
       if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
       this.ownerNonce = f.nonce;
       this.hello();
@@ -1218,7 +1222,7 @@ class Board {
 function show(b) {
   current = b;
   for (const x of boards.values()) x.el.hidden = x !== b;
-  $("#title").textContent = b ? `${b.project} · ${b.owner}` : "Bashboard";
+  if (b) $("#title").textContent = `${b.project} · ${b.owner}`; else $("#title").innerHTML = BRAND_HTML;
   $("#empty").hidden = !!b || !session;
   root.classList.toggle("board-open", !!b); root.classList.toggle("band", !!(b && b.band));
   renderBoards();
@@ -1528,13 +1532,13 @@ async function makeAccount() {
     await loadDevice();
     const ch = await rv("POST", "/v2/auth/challenge", { id: device.id });
     const challenge = ch.challenge;
-    let sig = await sign(device, join("dash-register-v2", device.id, challenge));
+    let sig = await sign(device, join("bashboard-register-v3", device.id, challenge));
     let r;
     try { r = await rv("POST", "/v2/accounts", { id: device.id, alg: device.alg, key: device.key, challenge, sig }); }
     catch (e) {
       if (e.code !== "taken") throw e;
       const ch2 = await rv("POST", "/v2/auth/challenge", { id: device.id });
-      sig = await sign(device, join("dash-signin-v2", device.id, ch2.challenge));
+      sig = await sign(device, join("bashboard-signin-v3", device.id, ch2.challenge));
       r = await rv("POST", "/v2/auth", { id: device.id, alg: device.alg, key: device.key, challenge: ch2.challenge, sig });
     }
     session = { id: r.id, token: r.token, expires: r.expires };
@@ -1559,7 +1563,7 @@ function signedOut() {
   if (s) s.close();
   dbDel("kv", "session");
   root.classList.remove("in", "drawer", "board-open", "band"); paneShown(); lineUp(true);
-  $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").textContent = "Bashboard";
+  $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").innerHTML = BRAND_HTML;
   showWelcome();
 }
 let kept = true;
@@ -1663,7 +1667,7 @@ async function about() {
 }
 async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.ownerID).length); }
 
-// The board's requests: link/PROTOCOL.md v2, for its own project only.
+// The board's requests: link/PROTOCOL.md v3, for its own project only.
 function allowed(project, method, path) {
   if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
   const p = path === "/" ? [] : path.slice(1).split("/");

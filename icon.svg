@@ -1,9 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="96" fill="#24584a"/>
-  <rect x="88" y="112" width="96" height="288" rx="18" fill="#f5f3ee"/>
-  <rect x="208" y="112" width="96" height="200" rx="18" fill="#f5f3ee"/>
-  <rect x="328" y="112" width="96" height="248" rx="18" fill="#f5f3ee"/>
-  <rect x="104" y="136" width="64" height="40" rx="8" fill="#e9b949"/>
-  <rect x="224" y="136" width="64" height="40" rx="8" fill="#9cc5b5"/>
-  <rect x="344" y="136" width="64" height="40" rx="8" fill="#9cc5b5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="1.15" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect x="1" y="1" width="30" height="30" rx="7" fill="#121211" stroke="#3a3a36" stroke-width="1.4"/>
+  <g fill="none" stroke="#34d399" stroke-width="2.5" stroke-linecap="square" filter="url(#glow)">
+    <path d="M11 8.5H8.4v15H11"/>
+    <path d="M21 8.5h2.6v15H21"/>
+  </g>
+  <g fill="none" stroke="#e8e7e2" stroke-linecap="round">
+    <path d="M15.4 7.8v16.4" stroke-width="2.8"/>
+    <circle cx="18.4" cy="18.8" r="3.3" stroke-width="2.8"/>
+  </g>
 </svg>

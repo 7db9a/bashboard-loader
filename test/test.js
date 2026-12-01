@@ -1,4 +1,4 @@
-// The v2 worked examples of link/PROTOCOL.md, run against loader.js's own functions.
+// The v3 worked examples of link/PROTOCOL.md, run against loader.js's own functions.
 "use strict";
 (async () => {
   const results = [], li = (ok, name, got) => {
@@ -23,28 +23,28 @@
     eq("guest id", guestID, "7acbed08534727246aeee51b936afcc3");
     eq("short id", shortID(guestID), "7acbed0853472724");
     const codeAlice = await encodeCode(guestID, secret, "Alice"), codeUTF = await encodeCode(guestID, secret, "Zoë 日本");
-    eq("Alice's code", codeAlice, "BB1-FB5Y-T22K-8WKJ-8TQE-WMDS-6TQW-RC1G-60R3-0C1G-60R3-0C1G-60R3-0C1G-AGBC-D5HP-BTKG");
-    eq("the UTF-8 code", codeUTF, "BB1-FB5Y-T22K-8WKJ-8TQE-WMDS-6TQW-RC1G-60R3-0C1G-60R3-0C1G-60R3-0C1G-PPKF-RENJ-1SMQ-MQK9-SB5J-2C");
+    eq("Alice's code", codeAlice, "BB1-FB5Y-T22K-8WKJ-8TQE-WMDS-6TQW-RC1G-60R3-0C1G-60R3-0C1G-60R3-0C1G-AGBC-D5HP-AYZB");
+    eq("the UTF-8 code", codeUTF, "BB1-FB5Y-T22K-8WKJ-8TQE-WMDS-6TQW-RC1G-60R3-0C1G-60R3-0C1G-60R3-0C1G-PPKF-RENJ-1SMQ-MQK9-SB0C-7W");
     const hash = await codeHash(secret);
-    eq("code hash", hash, "597180bc227fca16b7e751267e6711f88b1b29fe49cb62969046dd4068ce03aa");
+    eq("code hash", hash, "c7d6235f7f8c63ab5b90541082acfb9d434c6caf200dc5e90f9472ca6940ba48");
     const seal = { guestID, ownerID, ownerKey: OWNER, ownerName: "David", projectID: PROJECT, projectName: "Kitchen", nonce: b64(inviteNonce), via: "code" };
     const blob = await sealInvite(secret, seal, gcmNonce);
-    eq("the sealed blob", blob, "BAQEBAQEBAQEBAQEg4u98tA7OvRLDMvcEGuquD+KTTyHk/faqEr/DSuf0+y/bE9RgXUy3Y07l05AH6vAhYfY4BjnPdAga+yCmLHTFPl0RFmfb08Y8k874auKa5x65Se/UVqEVfzc9cc5mApdjL2Objtu6UONbWS35lzQFjnDMXh/LgGuOkw66A1gPRlNZwgaNZXy5BSXpYKQIu+6ijL9CZq5VBaVhZw6Cg9dXY1DM8e819ORH0V5BnRlR1VgJEbvVrf+PnxzBmD0QO9rwKljUr0QdQtw8cP+LQTyE7X3PK8yUanMGv/eYNolRi8RDf1Bm18tfsCyN0mKU9c+5B51AD31a52P5Iy60r9PMFWFESpQ37NEGm61wN1a");
-    eq("the AAD", hex(await inviteAAD(guestID, ownerID, PROJECT)), "646173682d696e766974652d7365616c2d76320a017acbed08534727246aeee51b936afcc3367af743bc4a7fda0c41ab328de2d0f800112233445566778899aabbccddeeff");
+    eq("the sealed blob", blob, "BAQEBAQEBAQEBAQERuRgy2IePpgSzUaVAvVmhwc5QMBDIFVWLozacCNhAH2TFZF8DCTPWF3G9YaAfdpUPg3fYq9xC1+g4tDMBi3MWfFPA4zGYxf/EUNyCPBTsAf9dXsdZRjSUdg+C5m06h5/iYtHRcMFLzr3FdbOVZsMpB9Bgdt5VHa3mnyfpL1YBfiozqXSzeoLMxkIC03vxsX8Wuyx0Sy+Nc9AfgpwOPc0pN2x4wyguWnQ+C4xDqDpwfQ4JJEA5+8exmO8YWXxanhGMYsTH+QxHsmlw5hNAvoVrhuW76rl2Fg5BD8lOo6ClDd7rWRm33rjuyKkBGZWK9tNhIibkJBh6IzpMx3CKV3MRV1sItS7qYpuP7Pk6j2O");
+    eq("the AAD", hex(await inviteAAD(guestID, ownerID, PROJECT)), "62617368626f6172642d696e766974652d7365616c2d76330a017acbed08534727246aeee51b936afcc3367af743bc4a7fda0c41ab328de2d0f800112233445566778899aabbccddeeff");
     const opened = await openInvite(secret, blob, guestID, ownerID, PROJECT);
     eq("the seal opens", [opened.v, opened.owner_id, opened.owner_key, opened.owner_name, opened.project_id, opened.project_name, opened.nonce, opened.via].join("|"),
-      [2, ownerID, OWNER, "David", PROJECT, "Kitchen", b64(inviteNonce), "code"].join("|"));
-    eq("safety code, Ed25519", await safetyCode(OWNER, "ed25519", GUEST), "384171982238");
-    eq("safety code, P-256", await safetyCode(OWNER, "p256", P256), "946904298028");
-    eq("safety code, grouped", group(await safetyCode(OWNER, "ed25519", GUEST), 4), "3841 7198 2238");
+      [3, ownerID, OWNER, "David", PROJECT, "Kitchen", b64(inviteNonce), "code"].join("|"));
+    eq("safety code, Ed25519", await safetyCode(OWNER, "ed25519", GUEST), "774984615109");
+    eq("safety code, P-256", await safetyCode(OWNER, "p256", P256), "470403034332");
+    eq("safety code, grouped", group(await safetyCode(OWNER, "ed25519", GUEST), 4), "7749 8461 5109");
     eq("the guest's spent signature", await sign({ alg: "ed25519", priv: guestK }, spentMessage(ownerID, guestID, PROJECT, hash)),
-      "PPqCg+YKbyBmJi3d+TyhnrpQMjr8nBH97ABQ8GdiGIW78l89MJn+lPEbUNK42Stw79ZdCyB2D4fTaUWDH2h7Dg==");
+      "vWbb2BWbyCQvWR0+m/ofnfa/zNeiLxiTEdI8+MzaXE0XUYBDIUDiwMRvZlENKfzrO6H1ycTmjfRSmG1oSpTaBA==");
     eq("the guest's bind signature", await sign({ alg: "ed25519", priv: guestK }, bindMessage("guest", ownerID, guestID, PROJECT, GFP, OFP, ON)),
-      "h8oT9ic61l0UMuC+4VN98qXxYQHkqHAOiYG9KCsCxDLfpgU6ykapkHh4k+wBRpm8jfSfmQjMD3K8S4MksZmzDA==");
+      "Fnf2A3NTkmUgKAZ4ZdBzUu9prwgJiMKc8Av9Pb1SWP0vpvOeNDBEYfJRsxKZ7Gd5qKwUg//zekTsGTM1KOS2CA==");
     eq("the owner's bind signature", await sign({ alg: "ed25519", priv: ownerK }, bindMessage("owner", ownerID, guestID, PROJECT, OFP, GFP, GN)),
-      "mg9m1BkRZkeffhpIJidA08tfQfbf29+pGwET8Z0I5/9nk03spovsB8U9zegi4o7ijVMYN2yImUJufCq/uk96BQ==");
+      "lzSTxf/CcbpXqjxnqRyMIyizv05V6d25lsWsffcUgebgk2pijN6a2Wu94cbmsZ7oW63YcmGT7kxWblyHY/4hAg==");
     eq("the add-device signature", await sign({ alg: "ed25519", priv: guestK }, deviceMessage(ON, ownerID, guestID, "p256", P256, "iPad", hash)),
-      "lI12tnvp+HnG0ULlP75Rry7qP8gj6gSpiRARWCDd1kiqrBV+sT6zifDg9aHYD4iwGcYCqxONyNal9+Jk+dZ6Cg==");
+      "WjhA9fqHACpdln3nSkuKCnw0ti/5bF8qOa1nzGraUUPZjvu3zXUQ7U9Piiq+On15ALKjvHwRCKPwjrJTfyqeDA==");
 
     // The code reads back, in any accepted spelling; a bad code is refused.
     const dec = await decodeCode("  " + codeAlice.toLowerCase() + "\n");
@@ -120,7 +120,7 @@
     const p256 = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256",
       d: b64url(Uint8Array.from(p256D.match(/../g), x => parseInt(x, 16))),
       x: b64url(p256Pub.slice(1, 33)), y: b64url(p256Pub.slice(33)) }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-    const pmsg = "dash-p256-check-v2", psig = await sign({ alg: "p256", priv: p256 }, pmsg);
+    const pmsg = "bashboard-p256-check-v3", psig = await sign({ alg: "p256", priv: p256 }, pmsg);
     eq("P-256: a 65-byte key and a 64-byte signature", [unb64(P256).length, unb64(psig).length].join(), "65,64");
     window.P256 = { key: P256, sig: psig, msg: pmsg };
     document.getElementById("p256").value = JSON.stringify(window.P256);
