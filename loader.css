@@ -1,7 +1,7 @@
-/* The dashboard's look (round two: its colours and type, Light, Dark or Auto), its round
+/* The bashboard's look (round two: its colours and type, Light, Dark or Auto), its round
    opener and its left pane: a rail beside the board on a laptop, a drawer over it on a phone.
    The board fills the rest. A board page that draws its own top band with room for the
-   opener (it says so: html.band) gets the whole window; one that doesn't (an older dashboard)
+   opener (it says so: html.band) gets the whole window; one that doesn't (an older bashboard)
    gets the window below the loader's band on a phone, and beside the opener on a laptop. */
 @font-face {
   font-family: "Space Mono"; font-style: normal; font-weight: 400; font-display: swap;
@@ -176,7 +176,7 @@ html.in body { padding-left: var(--pane-w); }
 @media (max-width: 799px) {
   html.in body { padding-left: 0; padding-top: var(--band-h); }
   html.in.band.board-open body { padding-top: 0; }
-  /* the dashboard's phone band: 70 px under the safe area, 12 px in; the opener at 12, 11 */
+  /* the bashboard's phone band: 70 px under the safe area, 12 px in; the opener at 12, 11 */
   :root { --band-h: calc(70px + env(safe-area-inset-top)); }
   #bar { display: flex; align-items: center; gap: 10px; position: fixed; top: 0; left: 0; right: 0; z-index: 50; height: var(--band-h);
     padding: env(safe-area-inset-top) 12px 0; background: linear-gradient(var(--bg) 60%, transparent); pointer-events: none; }

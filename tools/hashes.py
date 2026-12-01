@@ -4,7 +4,7 @@
 Run from anywhere (standard library only). It checks that loader.js and sw.js name the
 same VERSION, writes the SRI hashes of loader.js and loader.css into index.html, writes
 the table of file hashes into README.md, and prints them. With --pin PATH it also writes
-that JSON pin: the dashboard's link/loader.json, which its owners' machines compare the
+that JSON pin: the bashboard's link/loader.json, which its owners' machines compare the
 live site with. tools/ itself is not pinned: nothing in the loader loads it.
 """
 import base64

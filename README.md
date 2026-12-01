@@ -21,7 +21,7 @@ other site. It is small on purpose, so that you can read all of it:
 
 ## What you see
 
-Signed out, just the welcome: a name, and **Make my code**, calm in the middle. Signed in, the page has the dashboard's
+Signed out, just the welcome: a name, and **Make my code**, calm in the middle. Signed in, the page has the bashboard's
 shape and look (round two: its colours and type, Light, Dark or Auto as the device is set):
 a pane on the left, and the open board filling the rest, with **one top band, the board's**:
 the loader's round opener at its left, the board's name once and whose it is, the board's
@@ -46,7 +46,7 @@ rows under small headings, in order:
 - **Settings**: **Look** (Light, Dark, Auto; the boards follow it), **About the loader** (the
   version and the file hashes this browser runs) and **Sign out**, with who is signed in.
 
-A board page from before 1.2.0's dashboard draws no band of its own for the opener; the
+A board page from before 1.2.0's bashboard draws no band of its own for the opener; the
 loader then keeps its own band above it on a phone, and the opener beside it on a laptop.
 
 ## How a guest starts
@@ -149,14 +149,14 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `3921233adf7c62ed614e91ec5490feee9c49fb92186ab4af75043fa802541131` |
+| `index.html` | `b87dc828eaf033b055f5937da6049384d70ccf3b15c9963793709a2b82bd8c3f` |
 | `loader.js` | `f7d3eb6d1877d600028ffe7ec5ff9e2308e9522fe132c379df21f252271fe23c` |
-| `loader.css` | `e3fceeef3da54746a000391eedfc63ae61edf4dd93a1836be13710b6ebf582b9` |
+| `loader.css` | `b75e7e26997aa808d733417cbde8d48b5e4bc9505572047443c4e6a83a6aa5b5` |
 | `frame.html` | `0cf8e0067165c1ed214fb078d9e58a61a6f8e492d71e961645f04856f20d458a` |
 | `sw.js` | `aa0c2880eacf45ab4338d32291173549d93cbfb898d70c668ed0ab6694b28659` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
-| `test/index.html` | `d6d5fbd74d289cafaa2ad0c1e9aded67803248f9085be4121a7cf864a6b4dc9e` |
+| `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
 | `test/test.js` | `fad7643249a445b07ce5310f9b741fbab0c016847c330f860d20accc8b07aaee` |
 <!-- /hashes -->
 
@@ -218,7 +218,7 @@ origin-correct ceremony. A board that has no owner lease never calls it.
 
 `band()` (since 1.2.0; a board checks that it is there) says the board draws its own top
 band with the opener's place kept free at its left (48 px round; 14 px from the left and 12 px
-from the top on a laptop, 12 and 11 under the safe area on a phone: the dashboard's own band): the loader then gives it the whole window and floats its round opener over
+from the top on a laptop, 12 and 11 under the safe area on a phone: the bashboard's own band): the loader then gives it the whole window and floats its round opener over
 that place. From then on the loader tells the frame its Look and whether the rail is open
 (the band needs no room for the opener then), as a `dash-loader` event on the frame's
 window with `detail: {look: "light" | "dark" | "auto", rail}`. It is only about the look of
@@ -259,7 +259,7 @@ with 403 `{"error": "not-allowed"}`. The owner's machine checks the same list ag
 decides whether the device may do each one: the loader never grants an owner action.
 
 The guest channel itself (the binding, frames, pieces, adding devices) is specified in
-the dashboard's `link/PROTOCOL.md`; `loader.js` implements it.
+the bashboard's `link/PROTOCOL.md`; `loader.js` implements it.
 
 ## Keys, codes and pins
 
@@ -310,7 +310,7 @@ the code was scanned in person, or with them if it was copied or sent. An owner 
 machine is asleep is remembered and retried when you next open that board.
 
 The new device's own code is the same `BB1` code; the old device decodes it, not a
-username. The wire messages are in the dashboard's `link/PROTOCOL.md` v3.
+username. The wire messages are in the bashboard's `link/PROTOCOL.md` v3.
 
 ## Offline
 
@@ -336,7 +336,7 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
   the spent and bind signatures, the add-device signature, and the P-256 vector), plus
   code rejections, wrong-secret/wrong-id seals, the anti-downgrade and single-use
   decisions, base64, pieces and paths, and prints PASS or FAIL.
-- **End to end:** the dashboard's `tests/loader-test.mjs` (`node tests/loader-test.mjs
+- **End to end:** the bashboard's `tests/loader-test.mjs` (`node tests/loader-test.mjs
   <this folder>`) starts a local rendezvous, an owner's machine and headless Chrome, and
   plays a guest from her code to removal.
 - **A copy against a local rendezvous.** The published loader has no switch for its
@@ -354,12 +354,12 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 
 1. Change `VERSION` in both `loader.js` and `sw.js` (the service worker installs the new
    files only when `sw.js` changes).
-2. Run `python3 -I tools/hashes.py --pin <the dashboard's checkout>/link/loader.json`
+2. Run `python3 -I tools/hashes.py --pin <the bashboard's checkout>/link/loader.json`
    (standard library only). It refuses two different versions, writes the SRI hashes into
-   `index.html` and the table above into this file, and writes the dashboard's pin.
-3. Run the self-test and the dashboard's `tests/loader-test.mjs`, then commit here.
-4. On the dashboard side, the changed `link/loader.json` is a commit there, reviewed like
-   any other; each owner's `dashboard-link` takes it on when it restarts (it is rebuilt
+   `index.html` and the table above into this file, and writes the bashboard's pin.
+3. Run the self-test and the bashboard's `tests/loader-test.mjs`, then commit here.
+4. On the bashboard side, the changed `link/loader.json` is a commit there, reviewed like
+   any other; each owner's `bashboard-link` takes it on when it restarts (it is rebuilt
    with the new pin). Until then their boards report a mismatch, which is the point.
 
 `tools/` is served by GitHub Pages too, but nothing in the loader loads it, so it isn't
