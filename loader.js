@@ -498,8 +498,13 @@ async function handleGuestQR(f) {
     p = { inviteID: id, mode: f.type, ownerID, projectID: f.projectID, ownerKey: f.ownerKey,
       secret: f.secret, created: Date.now(), expires: Date.now() + QR_TTL_MS, state: "asking", sentAt: 0 };
     qrPending.push(p);
-    await saveQrInvites();
   }
+  if (!p.code12) {
+    // Shown while the owner still has the claim: they compare the same digits before
+    // they tap Let in, for a copied link.
+    p.code12 = await safetyCode(f.ownerKey, device.alg, device.key);
+  }
+  await saveQrInvites();
   if (!p.reply) note("A board invite is waiting. Asking to join…", false);
   renderBoards();
   await qrSendClaim(id);
@@ -529,6 +534,10 @@ async function qrSendClaim(id) {
   renderBoards();
 }
 async function qrTakeReply(p, inv, seal) {
+  if (!p.ownerKey || seal.owner_key !== p.ownerKey) {
+    note(say("key-changed", seal.owner_name), true);
+    p.state = "done"; await saveQrInvites(); renderBoards(); return;
+  }
   const pin = await dbGet("pins", pinKey(p.ownerID));
   if (pin && pin.key !== seal.owner_key) {
     note(say("key-changed", pin.ownerName || seal.owner_name), true);
@@ -569,24 +578,28 @@ async function qrForget(p) {
   renderBoards();
 }
 function qrNoteSignal(m) {
-  if (m.type !== "routing-removed") return;
+  if (m.type !== "routing-removed" || !session) return;
   const p = qrPending.find(x => x.inviteID === m.project_id);
-  if (p && p.state !== "replied") p.removedAt = p.removedAt || Date.now();
+  // Only our own claim envelope's removal counts here (the other direction's ids), and
+  // only while we are waiting; a reply already turned it into a confirm/replied card.
+  if (p && m.owner_id === session.id && m.guest_id === p.ownerID &&
+      (p.state === "asking" || p.state === "asked")) p.removedAt = p.removedAt || Date.now();
 }
 async function qrTick() {
   if (!session) return;
   let changed = false;
   for (const p of [...qrPending]) {
-    if (p.removedAt && Date.now() - p.removedAt > 15000) {
-      qrPending = qrPending.filter(x => x !== p); changed = true;
-      note("That invite ended, or someone else used it.", false); continue;
-    }
     if (p.expires && Date.now() > p.expires) {
       qrPending = qrPending.filter(x => x !== p); changed = true;
       note("That invite expired. Ask for a new one.", false); continue;
     }
-    if (p.state === "confirm") continue;
-    if ((p.state === "asking" || p.state === "asked") && (!p.sentAt || Date.now() - p.sentAt > 25000)) qrSendClaim(p.inviteID);
+    if (p.state === "confirm" || p.state === "replied") continue;
+    if (p.removedAt && Date.now() - p.removedAt > 15000) {
+      qrPending = qrPending.filter(x => x !== p); changed = true;
+      note("That invite ended, or someone else used it.", false); continue;
+    }
+    if ((p.state === "asking" || p.state === "asked") && !p.removedAt &&
+        (!p.sentAt || Date.now() - p.sentAt > 25000)) qrSendClaim(p.inviteID);
   }
   if (changed) { await saveQrInvites(); renderBoards(); }
 }
@@ -1396,6 +1409,15 @@ function inviteCard(x) {
     x.requiresCompare ? h("div", { className: "cmp" }, h("p", { className: "small hint" }, `Compare this code with ${x.seal.owner_name} before accepting:`), h("div", { className: "code" }, x.code || "")) : null,
     h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => acceptInvite(x) }, "Accept"), h("button", { onclick: () => declineInvite(x) }, "Decline")));
 }
+function qrWaitingCard(p) {
+  if (p.mode !== "link" || (p.state !== "asking" && p.state !== "asked")) return null;
+  return h("div", { className: "inv" },
+    h("div", { className: "bname" }, "A board invite"),
+    h("div", { className: "bline" }, "Waiting for the owner to let you in"),
+    h("div", { className: "cmp" }, h("p", { className: "small hint" }, "Compare these 12 digits with the owner:"),
+      h("div", { className: "code" }, group(p.code12 || "", 4))),
+    h("div", { className: "bacts" }, h("button", { onclick: () => qrForget(p) }, "Cancel")));
+}
 function qrCard(p) {
   const s = p.reply && p.reply.seal;
   if (!s) return null;
@@ -1413,7 +1435,14 @@ function qrCard(p) {
 function renderBoards() {
   if (!session) return;
   const qrRows = qrPending.filter(p => p.state !== "done");
-  const qrCards = qrRows.filter(p => p.state === "confirm" && p.reply).map(qrCard).filter(Boolean);
+  // A DOM element has one parent: make a fresh card for each container (#elist on a phone
+  // with no boards, and #invites in the pane) instead of moving the same nodes.
+  const qrCardsFor = () => [
+    ...qrRows.map(qrWaitingCard).filter(Boolean),
+    ...qrRows.filter(p => p.state === "confirm" && p.reply).map(qrCard).filter(Boolean),
+  ];
+  const hasQrCards = qrRows.some(p => (p.mode === "link" && (p.state === "asking" || p.state === "asked")) ||
+    (p.state === "confirm" && !!p.reply));
   const rows = new Map();
   for (const [k, a] of Object.entries(accepted)) rows.set(k, { ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project, accepted: true });
   for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, local: true });
@@ -1444,14 +1473,15 @@ function renderBoards() {
     ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, h("span", { className: "tile" }, icon("board")),
       h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
       h("span", { className: "bline" }, p.state === "confirm" ? "compare the digits" : "asking to join…")))),
+    ...qrCardsFor().map(card => h("li", {}, card)),
     ...invites.map(x => h("li", {}, inviteCard(x))),
     ...(rows.size || invites.length || qrRows.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
   $("#eline").textContent = `Signed in as ${name} · Sign out is in ☰`;
   const cur = current;
   $("#thisboard").hidden = !cur;
   $("#leaveIt").hidden = !cur;
-  $("#invites-h").hidden = !(invites.length || qrCards.length);
-  $("#invites").replaceChildren(...qrCards, ...invites.map(inviteCard));
+  $("#invites-h").hidden = !(invites.length || hasQrCards);
+  $("#invites").replaceChildren(...qrCardsFor(), ...invites.map(inviteCard));
   $("#homeCode").replaceChildren(codeCard());
   const dlg = $("#codeDialogCard"); if (dlg) dlg.replaceChildren(codeCard());
   renderCode().catch(() => {});
@@ -1699,7 +1729,9 @@ async function start() {
     try { if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) { await loadDevice(); await refreshSession(); } } catch { session = null; }
   }
   if (fragmentInvite && fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; }
-  else if (fragmentInvite && !session) note("A board invite is waiting. Pick a name to join.", false);
+  else if (fragmentInvite && !session) note(fragmentInvite.type === "enroll"
+    ? "Sign in on the leased device to add this passkey."
+    : "A board invite is waiting. Pick a name to join.", false);
   setInterval(() => qrTick().catch(() => {}), 15000);
   addEventListener("online", () => { qrTick().catch(() => {}); });
   if (session) home().catch(e => { session = null; showWelcome(); note(say(e.code || "network"), true); });
