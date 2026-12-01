@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -552,7 +552,9 @@ async function qrTakeReply(p, inv, seal) {
   const other = pins.find(x => x.ownerName && x.ownerName.toLowerCase() === seal.owner_name.toLowerCase());
   p.reply = { invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal };
   p.code12 = await safetyCode(seal.owner_key, device.alg, device.key);
-  p.warn = other ? `This is a different “${seal.owner_name}” than the one you already have. Compare the digits before opening.` : "";
+  p.warn = other ? (p.mode === "qr"
+    ? `This is a different “${seal.owner_name}” than the one you already have. Only open if you scanned their screen in person.`
+    : `This is a different “${seal.owner_name}” than the one you already have. Compare the digits before opening.`) : "";
   p.state = "confirm";
   await saveQrInvites();
   renderBoards();
@@ -1425,14 +1427,17 @@ function qrWaitingCard(p) {
 function qrCard(p) {
   const s = p.reply && p.reply.seal;
   if (!s) return null;
+  // An in-person scan carried the owner's key and S from their screen to the camera, and
+  // their laptop admits it without showing the 12 digits; the one-tap confirmation is the
+  // proof. A copied link's owner approves by hand and both sides compare the digits.
   return h("div", { className: "inv" + (p.warn ? " flag" : "") },
     h("div", { className: "bname" }, s.project_name),
     h("div", { className: "bline" }, s.owner_name + (p.mode === "qr" ? " · you scanned this in person" : " · let you in")),
     p.warn ? h("div", { className: "flagline" }, p.warn) : null,
-    h("div", { className: "cmp" }, h("p", { className: "small hint" }, p.mode === "qr"
-      ? `You scanned this from ${s.owner_name}'s screen in person? Check these digits with them:`
-      : `The owner let you in. Compare these digits with ${s.owner_name}:`),
-      h("div", { className: "code" }, group(p.code12 || "", 4))),
+    p.mode === "qr"
+      ? h("p", { className: "small hint" }, `You scanned this from ${s.owner_name}'s screen in person?`)
+      : h("div", { className: "cmp" }, h("p", { className: "small hint" }, `The owner let you in. Compare these digits with ${s.owner_name}:`),
+        h("div", { className: "code" }, group(p.code12 || "", 4))),
     h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => qrAccept(p) },
       p.mode === "qr" ? "Open board" : "Accept"), h("button", { onclick: () => qrForget(p) }, "Not now")));
 }
@@ -1476,7 +1481,7 @@ function renderBoards() {
     h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i.owner, i.project, boards.get(i.ownerID + "/" + i.projectID)), icon("chev")))),
     ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, h("span", { className: "tile" }, icon("board")),
       h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
-      h("span", { className: "bline" }, p.state === "confirm" ? "compare the digits" : "asking to join…")))),
+      h("span", { className: "bline" }, p.state === "confirm" ? (p.mode === "qr" ? "ready to open" : "compare the digits") : "asking to join…")))),
     ...qrCardsFor().map(card => h("li", {}, card)),
     ...invites.map(x => h("li", {}, inviteCard(x))),
     ...(rows.size || invites.length || qrRows.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));

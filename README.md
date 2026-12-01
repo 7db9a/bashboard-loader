@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.3.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.3.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -149,11 +149,11 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `b87dc828eaf033b055f5937da6049384d70ccf3b15c9963793709a2b82bd8c3f` |
-| `loader.js` | `f7d3eb6d1877d600028ffe7ec5ff9e2308e9522fe132c379df21f252271fe23c` |
+| `index.html` | `ce0ac00309ce7157a2ac69f7c96278d9e5d45fe4422aa0058d2556dc7099f4f8` |
+| `loader.js` | `96489e39aa78f7f478f4ec02d5039c09e50950eb9762da7dc10bbdfe80962a34` |
 | `loader.css` | `b75e7e26997aa808d733417cbde8d48b5e4bc9505572047443c4e6a83a6aa5b5` |
 | `frame.html` | `0cf8e0067165c1ed214fb078d9e58a61a6f8e492d71e961645f04856f20d458a` |
-| `sw.js` | `aa0c2880eacf45ab4338d32291173549d93cbfb898d70c668ed0ab6694b28659` |
+| `sw.js` | `76bfb202f5c38069378f28ae1a145c5a2107b5015bc8a3d996d4387114468553` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
@@ -284,13 +284,15 @@ the bashboard's `link/PROTOCOL.md`; `loader.js` implements it.
   either can be accepted. An exact replay of an accepted board is ignored.
 - **12 digits.** The loader computes the code itself from the sealed owner key and this
   device's key, and shows it before Accept when the code was shared, when it was a code
-  invite, when a second board came, or when an owner name now has a different owner id.
-  The owner's machine sees the same code; the owner confirms on its side. The `code` in a
-  `pending` frame is never trusted or shown.
+  invite, or when a second board came. A name clash with a different owner id shows it
+  too, except on an in-person QR, where it warns you to open only if you scanned their
+  screen. The owner's machine sees the same code; the owner confirms on its side. The
+  `code` in a `pending` frame is never trusted or shown.
 - **Pins.** Per `owner_id`, the key in the sealed invite is pinned when you accept. Every
   connection must prove that key over the DTLS fingerprints (`bashboard-bind-v3`); a different
   key is the loud **Stop: key changed** alarm. A different `owner_id` with the same name
-  is not merged: it needs the 12 digits.
+  is not merged: a copied link shows the 12 digits, and an in-person QR warns you to open
+  only if you scanned their screen.
 - **Replacing a pin.** If an owner tells you, in person or by phone, that they set up
   their machine again, open **Owners pinned** (under This device), find them, type their
   name and tap **Forget this key**. The next invite pins the new key, and you compare the
