@@ -149,15 +149,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `ef85b88d51890f2e70c2b1e275d14e86b1c62eaf9926e5129ab0d60c7a8641a3` |
-| `loader.js` | `a19eb0b4a04877f84715804ffb036798165cc8eceecfe51fbb4691314331024d` |
-| `loader.css` | `b75e7e26997aa808d733417cbde8d48b5e4bc9505572047443c4e6a83a6aa5b5` |
-| `frame.html` | `c813d683c8df3f19f854004185b15146a389c8cdf75647e1b14fe986778c8939` |
-| `sw.js` | `aa4cf640e11b0511375cae50ec63df17acc7c0600c3c11b495f50566febe5d26` |
+| `index.html` | `d57e066b79463f1c4c67f89ed015e9ca06140a4097c1a232e539d9aff9e6e3a4` |
+| `loader.js` | `e9c360a054f832bb7c4776b85fc51bd98ba452edc0d1b528f492dfd5df05703f` |
+| `loader.css` | `03727d2bbbf3d915bc97aaf14949024ed456f81cd2405cbf8ea4dde8967a4b68` |
+| `frame.html` | `19ae0c72363d4ac5309ccc9bd1903c71fe071de2620a4d5566b4395e533d9d8d` |
+| `sw.js` | `8063dadaf9a029448be43ed3d20aaf938b9bd7b3c06f0705cf9b06eb207da467` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `fad7643249a445b07ce5310f9b741fbab0c016847c330f860d20accc8b07aaee` |
+| `test/test.js` | `6af2f362266347ee797df9b3916457748444562452ece5b53670be926c1e6b89` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -206,8 +206,24 @@ still v1; the guest channel behind it is v3):
 DASH_LOADER = { v: 1, ownerName: "ann", project: "demo", user: "bo",
                 owner: { get(options), create(options) },  // since 2.1.0: WebAuthn, top level
                 request(method, path, body),    // → Promise of {status, type, body}
-                band() }                        // since 1.2.0: "I draw the top band"
+                band(),                         // since 1.2.0: "I draw the top band"
+                download(name, bytes),          // since 2.4.0: top-level attachment download
+                viewPdf(name, bytes) }          // since 2.4.0: top-level PDF viewer
 ```
+
+`download(name, bytes)` (since 2.4.0) lets the active open board save a fetched chat
+attachment without loosening `<iframe sandbox="allow-scripts">` (no `allow-downloads`).
+The loader checks that the board is the active one, checks `1 <= bytes.byteLength <= 5 MiB`,
+sanitizes the filename itself, and triggers a browser download of an `application/octet-stream`
+Blob (never trusting a page-supplied MIME type).
+
+`viewPdf(name, bytes)` (since 2.4.0) views a verified PDF (`%PDF-` magic bytes, up to 5 MiB)
+in a top-level `<dialog>` (since Chrome blocks PDFs inside `sandbox="allow-scripts"`).
+The loader generates an unguessable 32-hex token, hands the bytes in memory to `sw.js`,
+loads `./artifact/<token>` (served by `sw.js` with `Content-Type: application/pdf`,
+`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, never cached or forwarded to
+the network; falling back to a `blob:` URL if the service worker isn't controlling yet),
+and revokes the token as soon as the dialog or board closes.
 
 `owner` (since 2.1.0) is the owner lease's step-up ceremony. The board's frame has an opaque
 origin and cannot run WebAuthn, so it asks the loader, at the loader's own origin, to run
@@ -237,8 +253,8 @@ Between `frame.html` and the loader, over the port, every message carries `v: 1`
 | --- | --- |
 | frame → loader (window) | `{t: "boot"}`, once |
 | loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port |
-| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}` |
-| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}` |
+| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}`; since 2.4.0 `{v: 1, t: "download", id, name, bytes}` and `{v: 1, t: "view-pdf", id, name, bytes}` |
+| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}`; since 2.4.0 `{v: 1, t: "download-result", id, ok, error?}` and `{v: 1, t: "view-pdf-result", id, ok, error?}` |
 
 The owner messages travel over that board's own private `MessagePort` (the one `request`
 uses), and the loader accepts them only for the active open board whose channel is ready,
@@ -250,7 +266,7 @@ challenge and `allowCredentials`; `create` carries the challenge, the user handl
 
 The loader sends on only the methods and paths a board needs, for that frame's project
 (`GET /`, `/index.html`, `/p/P`, `/api/projects`, `/api/p/P/state`,
-`/api/p/P/chat/<thread>`, `/api/p/P/changes/<card>`; `POST /api/p/P/notes`,
+`/api/p/P/chat/<thread>`, `/api/p/P/chat/<thread>/files/<id>/b64`, `/api/p/P/changes/<card>`; `POST /api/p/P/notes`,
 `/api/p/P/notes/<note>`, `/api/p/P/chat`, `/api/p/P/kickoff`, `/api/p/P/land`,
 `/api/p/P/merge`, `/api/p/P/manager`, `/api/p/P/lander`, `/api/p/P/skip`,
 `/api/p/P/owner/challenge`, `/api/p/P/owner/stepup`, `/api/p/P/owner/enroll/challenge`,

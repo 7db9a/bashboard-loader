@@ -99,13 +99,26 @@
 
     // Still true from v1: the wire limits and the paths a board may ask for.
     const body = "é\"\\\x01😀".repeat(5000) + "end";
-    const fr = pieces({ t: "req", id: 3, method: "POST", path: "/api/p/demo/chat" }, body).map(s => JSON.parse(s));
+    const rawFr = pieces({ t: "req", id: 3, method: "POST", path: "/api/p/demo/chat" }, body);
+    const fr = rawFr.map(s => JSON.parse(s));
     eq("pieces: joined back whole", fr.map(f => f.body).join(""), body);
+    eq("pieces: every frame fits MAX_FRAME", rawFr.every(s => enc.encode(s).length <= MAX_FRAME), true);
+    const bigBody = "A".repeat(250000);
+    const bigRaw = pieces({ t: "req", id: 4, method: "POST", path: "/api/p/demo/chat" }, bigBody);
+    eq("pieces: large base64/ASCII body joins back whole", bigRaw.map(s => JSON.parse(s).body).join(""), bigBody);
+    eq("pieces: large body frames fit MAX_FRAME", bigRaw.every(s => enc.encode(s).length <= MAX_FRAME), true);
+    eq("safeDownloadName strips paths and control chars", safeDownloadName("../../a\\b\x00\u202ec.png"), "bc.png");
+    eq("safeDownloadName falls back on dots", safeDownloadName(".."), "attachment");
     const ok = [["GET", "/"], ["GET", "/api/p/demo/state"], ["GET", "/api/p/demo/changes/card-one"],
+      ["GET", "/api/p/demo/chat/card-one/files/0123456789abcdef01234567/b64"],
+      ["GET", "/api/p/demo/chat/_project/files/0123456789abcdef01234567/b64"],
       ["POST", "/api/p/demo/notes"], ["DELETE", "/api/p/demo/notes/abc"],
       ["POST", "/api/p/demo/kickoff"], ["POST", "/api/p/demo/owner/challenge"],
       ["POST", "/api/p/demo/owner/stepup"], ["POST", "/api/p/demo/owner/enroll"]];
     const no = [["GET", "/api/p/other/state"], ["GET", "/api/p/demo/changes"], ["GET", "/api/p/demo/guests"],
+      ["GET", "/api/p/demo/chat/card-one/files/0123456789abcdef01234567"],
+      ["GET", "/api/p/demo/chat/card-one/files/0123456789abcdef01234567/download"],
+      ["POST", "/api/p/demo/chat/card-one/files/0123456789abcdef01234567/b64"],
       ["PUT", "/api/p/demo/notes"], ["POST", "/api/p/demo/owner/leases"], ["DELETE", "/api/p/demo/chat/x"]];
     eq("paths allowed for demo", ok.every(([m, p]) => allowed("demo", m, p)), true);
     eq("paths refused", no.filter(([m, p]) => allowed("demo", m, p)).map(x => x.join(" ")).join(", "), "");

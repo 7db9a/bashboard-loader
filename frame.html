@@ -12,8 +12,8 @@
 // writes the page into itself. README.md, "The board's frame", says why it is built so.
 (() => {
   if (parent === self) return;
-  let port = null, next = 0, ownerNext = 0;
-  const waiting = new Map(), ownerWaiting = new Map();
+  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0;
+  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map();
   addEventListener("message", e => {
     const d = e.data;
     if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
@@ -31,6 +31,24 @@
         ownerWaiting.delete(r.id);
         if (r.ok) w.ok(r.credential);
         else w.no(Object.assign(new Error(r.error || "failed"), { code: r.error, message: r.message }));
+        return;
+      }
+      // the top-level download's result: ok or error
+      if (r && r.t === "download-result") {
+        const w = dlWaiting.get(r.id);
+        if (!w) return;
+        dlWaiting.delete(r.id);
+        if (r.ok) w.ok();
+        else w.no(new Error(r.error || "download failed"));
+        return;
+      }
+      // the top-level PDF viewer's result: ok or error
+      if (r && r.t === "view-pdf-result") {
+        const w = pdfWaiting.get(r.id);
+        if (!w) return;
+        pdfWaiting.delete(r.id);
+        if (r.ok) w.ok();
+        else w.no(new Error(r.error || "pdf failed"));
         return;
       }
       const w = r && waiting.get(r.id);
@@ -57,6 +75,16 @@
       owner: Object.freeze({ get: owner("get"), create: owner("create") }),
       band: () => port.postMessage({ v: 1, t: "band" }), // the page draws its own top band, with room for the loader's opener
       go: path => port.postMessage({ v: 1, t: "go", path }), // All-boards channel: fetch path and mount a fresh frame
+      download: (name, bytes) => new Promise((ok, no) => {
+        const id = ++dlNext;
+        dlWaiting.set(id, { ok, no });
+        port.postMessage({ v: 1, t: "download", id, name, bytes });
+      }),
+      viewPdf: (name, bytes) => new Promise((ok, no) => {
+        const id = ++pdfNext;
+        pdfWaiting.set(id, { ok, no });
+        port.postMessage({ v: 1, t: "view-pdf", id, name, bytes });
+      }),
     });
     document.open(); document.write(d.html); document.close();
   });

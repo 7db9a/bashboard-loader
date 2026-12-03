@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src data:; manifest-src 'self'; worker-src 'self'; frame-src 'self'; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src data:; manifest-src 'self'; worker-src 'self'; frame-src 'self' blob:; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
@@ -8,7 +8,7 @@
 <title>Bashboard loader</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="loader.css" integrity="sha256-t15+Jpl6qAjXM0F8vejUi15LyVBVcgR0Q8TmqDpqpbU=">
+<link rel="stylesheet" href="loader.css" integrity="sha256-A3J9K7vz2RW8l6rxSUkCTtRW+BzSQFy/jqTd6JZ6S2g=">
 </head><body>
 <svg class="defs" aria-hidden="true"><defs>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h7"/></symbol>
@@ -79,5 +79,6 @@
 </main>
 <dialog id="codeDialog"><div class="dialogbar"><h2>Your invite code</h2><button type="button" id="codeClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="codeDialogCard"></div></dialog>
 <dialog id="ownerDialog"><div class="dialogbar"><h2 id="ownerTitle">Confirm it's you</h2><button type="button" id="ownerClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div class="more" id="ownerBody"></div><div class="owner-actions"><button type="button" id="ownerCancel">Cancel</button><button type="button" class="pill primary" id="ownerGo">Use passkey</button></div></dialog>
-<script src="loader.js" integrity="sha256-oZ6wtKBId/hHFYBP+wNnmBZcyOzuz+Ufu0aRMUMxAk0="></script>
+<dialog id="artDialog"><div class="dialogbar"><h2 id="artTitle">Document</h2><div class="art-actions"><button type="button" class="pill" id="artDl">Download</button><button type="button" id="artClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div></div><div id="artBody"></div></dialog>
+<script src="loader.js" integrity="sha256-6cNgoFT4Mrt8R3a4X8Ub2YukUu3A0bUo9JLf1d8FcD8="></script>
 </body></html>

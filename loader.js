@@ -6,7 +6,8 @@ const VERSION = "2.4.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
-const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8;
+const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8, MAX_DOWNLOAD = 5 * 1024 * 1024;
+const HIGH_WATER = 1024 * 1024, LOW_WATER = 256 * 1024;
 // One of five accent palettes, picked per page load and never persisted: the brackets and
 // cursor of the [bash:board] wordmark.
 document.documentElement.dataset.brand = ["blue", "green", "amber", "teal", "violet"][Math.floor(Math.random() * 5)];
@@ -725,7 +726,7 @@ const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", 
 const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
 class Channel {
   constructor(board) {
-    Object.assign(this, { board, next: 1, wait: new Map(), queue: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous" });
+    Object.assign(this, { board, next: 1, wait: new Map(), queue: [], out: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous" });
     this.settled = new Promise(ok => this.settle = ok);
   }
   async open() {
@@ -739,7 +740,9 @@ class Channel {
     pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
     pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.lost();
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
-    dc.onopen = () => { this.dcOpen = true; this.hello(); };
+    dc.bufferedAmountLowThreshold = LOW_WATER;
+    dc.onbufferedamountlow = () => this.flush();
+    dc.onopen = () => { this.dcOpen = true; this.hello(); this.flush(); };
     const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
     dc.onclose = () => then(() => this.lost());
     dc.onmessage = e => then(() => this.frame(e.data));
@@ -779,7 +782,16 @@ class Channel {
       setTimeout(() => this.later(() => this.end(code)), 1000);
     } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
   }
-  send(f) { if (this.dc && this.dc.readyState === "open") this.dc.send(typeof f === "string" ? f : JSON.stringify(f)); }
+  send(f) {
+    if (this.over) return;
+    this.out.push(typeof f === "string" ? f : JSON.stringify(f));
+    this.flush();
+  }
+  flush() {
+    while (this.out.length && this.dc && this.dc.readyState === "open" && !this.over && this.dc.bufferedAmount <= HIGH_WATER) {
+      try { this.dc.send(this.out[0]); this.out.shift(); } catch { break; }
+    }
+  }
   hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 3, nonce: this.nonce }); } }
   async frame(data) {
     if (this.over) return;
@@ -840,7 +852,8 @@ class Channel {
     while (this.state && !this.over && this.wait.size < IN_FLIGHT && this.queue.length) {
       const q = this.queue.shift(), id = this.next++;
       this.wait.set(id, q);
-      pieces({ ...q.f, id }, q.body).forEach(p => this.send(p));
+      this.out.push(...pieces({ ...q.f, id }, q.body));
+      this.flush();
     }
   }
   request(method, path, body) {
@@ -854,7 +867,10 @@ class Channel {
   end(code, tell, rv) {
     if (this.over) return;
     this.over = true; this.code = code; clearTimeout(this.timer);
-    if (tell) this.send({ t: "error", code, message: "" });
+    this.out = [];
+    if (tell && this.dc && this.dc.readyState === "open") {
+      try { this.dc.send(JSON.stringify({ t: "error", code, message: "" })); } catch {}
+    }
     if (this.call && !this.forgot) { calls.delete(this.call); sendSignal({ type: "bye", call: this.call, reason: "hangup" }); }
     setTimeout(() => this.pc && this.pc.close(), tell ? 300 : 0);
     [...this.wait.values(), ...this.queue].forEach(q => q.no(new Failure(code)));
@@ -865,17 +881,44 @@ class Channel {
 
 // ---------------------------------------------------------------- frames with a body, split
 function pieces(head, body) {
-  const whole = JSON.stringify(body === undefined ? head : { ...head, body });
-  if (enc.encode(whole).length <= MAX_FRAME) return [whole];
-  const out = [], room = f => MAX_FRAME - enc.encode(JSON.stringify({ ...f, body: "" })).length;
-  let f = { ...head, more: true }, left = room(f), cur = "";
-  for (const ch of body) {
-    const n = ch >= " " && ch < "\x7f" && ch !== '"' && ch !== "\\" ? 1 : enc.encode(JSON.stringify(ch)).length - 2;
-    if (n > left) { out.push(JSON.stringify({ ...f, body: cur })); f = { t: "cont", id: head.id, more: true }; left = room(f); cur = ""; }
-    cur += ch; left -= n;
+  if (body === undefined) return [JSON.stringify(head)];
+  if (body.length <= MAX_FRAME) {
+    const whole = JSON.stringify({ ...head, body });
+    if (enc.encode(whole).length <= MAX_FRAME) return [whole];
   }
-  delete f.more;
-  return [...out, JSON.stringify({ ...f, body: cur })];
+  const out = [], room = f => MAX_FRAME - enc.encode(JSON.stringify({ ...f, body: "" })).length;
+  let f = { ...head, more: true }, pos = 0;
+  const len = body.length;
+  while (pos < len) {
+    const left = room(f);
+    let end = Math.min(len, pos + left);
+    if (end < len && body.charCodeAt(end - 1) >= 0xd800 && body.charCodeAt(end - 1) <= 0xdbff) end--;
+    let chunk = body.slice(pos, end);
+    if (enc.encode(JSON.stringify(chunk)).length - 2 > left) {
+      let lo = 0, hi = end - pos;
+      while (lo < hi) {
+        let mid = (lo + hi + 1) >> 1;
+        if (pos + mid < len && body.charCodeAt(pos + mid - 1) >= 0xd800 && body.charCodeAt(pos + mid - 1) <= 0xdbff) {
+          if (mid < hi) mid++;
+          else mid--;
+        }
+        if (mid <= lo) break;
+        if (enc.encode(JSON.stringify(body.slice(pos, pos + mid))).length - 2 <= left) lo = mid;
+        else hi = mid - 1;
+      }
+      end = pos + lo;
+      chunk = body.slice(pos, end);
+    }
+    pos = end;
+    if (pos >= len) {
+      delete f.more;
+      out.push(JSON.stringify({ ...f, body: chunk }));
+    } else {
+      out.push(JSON.stringify({ ...f, body: chunk }));
+      f = { t: "cont", id: head.id, more: true };
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- the page, in plain words
@@ -1155,7 +1198,7 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
+  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
   booted(e) {
     if (this.port) return this.frame();
     const mc = new MessageChannel();
@@ -1213,6 +1256,25 @@ class Board {
     if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); this.tell(); this.sendEnroll(); return; }
     if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
     if (d && d.v === 1 && d.t === "go" && this.all) return this.go(d.path);
+    if (d && d.v === 1 && d.t === "download" && Number.isInteger(d.id)) {
+      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "download-result", id: d.id, ok: true } : { v: 1, t: "download-result", id: d.id, ok: false, error });
+      if (this !== current) return done(false, "not-active");
+      const bytes = d.bytes instanceof Uint8Array ? d.bytes : d.bytes instanceof ArrayBuffer ? new Uint8Array(d.bytes) : null;
+      if (!bytes || bytes.byteLength < 1) return done(false, "bad-bytes");
+      if (bytes.byteLength > MAX_DOWNLOAD) return done(false, "too-large");
+      try { triggerDownload(safeDownloadName(d.name), bytes); done(true); } catch { done(false, "download-failed"); }
+      return;
+    }
+    if (d && d.v === 1 && d.t === "view-pdf" && Number.isInteger(d.id)) {
+      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "view-pdf-result", id: d.id, ok: true } : { v: 1, t: "view-pdf-result", id: d.id, ok: false, error });
+      if (this !== current) return done(false, "not-active");
+      const bytes = d.bytes instanceof Uint8Array ? d.bytes : d.bytes instanceof ArrayBuffer ? new Uint8Array(d.bytes) : null;
+      if (!bytes || bytes.byteLength < 1) return done(false, "bad-bytes");
+      if (bytes.byteLength > MAX_DOWNLOAD) return done(false, "too-large");
+      if (!isPdfBytes(bytes)) return done(false, "not-pdf");
+      openPdfArtifact(this, safeDownloadName(d.name), bytes).then(() => done(true), e => done(false, (e && e.message) || "pdf-failed"));
+      return;
+    }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
     const okPath = this.all ? allowedAll(d.method, d.path) : allowed(this.project, d.method, d.path);
@@ -1719,13 +1781,85 @@ async function about() {
 }
 async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.ownerID).length); }
 
+function isPdfBytes(b) {
+  return b && b.byteLength >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d;
+}
+function triggerDownload(name, bytes) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const a = document.createElement("a");
+  a.download = name; a.href = url; a.rel = "noopener"; a.style.display = "none";
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+let artState = null, artSeq = 0;
+function swArtifact(msg) {
+  const ctl = navigator.serviceWorker && navigator.serviceWorker.controller;
+  if (!ctl) return Promise.resolve(false);
+  return new Promise(ok => {
+    const mc = new MessageChannel();
+    const t = setTimeout(() => ok(false), 3000);
+    mc.port1.onmessage = e => { clearTimeout(t); ok(!!(e.data && e.data.ok)); };
+    try { ctl.postMessage(msg, [mc.port2]); } catch { clearTimeout(t); ok(false); }
+  });
+}
+function closeArtifact() {
+  artSeq++;
+  const st = artState;
+  artState = null;
+  if (st) {
+    if (st.token) swArtifact({ t: "del-artifact", token: st.token });
+    if (st.blobUrl) URL.revokeObjectURL(st.blobUrl);
+  }
+  const body = $("#artBody");
+  if (body) body.replaceChildren();
+  const dlg = $("#artDialog");
+  if (dlg && dlg.open) dlg.close();
+}
+async function openPdfArtifact(board, name, bytes) {
+  closeArtifact();
+  const seq = ++artSeq;
+  const token = hex(crypto.getRandomValues(new Uint8Array(16)));
+  let src = "", usedToken = null, blobUrl = null;
+  if (await swArtifact({ t: "put-artifact", token, name, bytes })) {
+    src = "artifact/" + token;
+    usedToken = token;
+  } else {
+    blobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    src = blobUrl;
+  }
+  if (seq !== artSeq || board !== current || board.closed) {
+    if (usedToken) swArtifact({ t: "del-artifact", token: usedToken });
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    throw new Error(seq !== artSeq ? "cancelled" : "not-active");
+  }
+  artState = { board, token: usedToken, blobUrl, name, bytes };
+  const dlg = $("#artDialog");
+  $("#artTitle").textContent = name;
+  $("#artBody").replaceChildren(h("iframe", { className: "art-pdf", src, title: name }));
+  if (!dlg.open) dlg.showModal();
+}
+function safeDownloadName(raw) {
+  if (typeof raw !== "string") return "attachment";
+  let n = raw.replace(/\\/g, "/").split("/").pop() || "";
+  n = n.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "").trim().replace(/^\.+/, "");
+  if (!n) return "attachment";
+  if (n.length > 120) {
+    const dot = n.lastIndexOf(".");
+    const ext = dot > 0 ? n.slice(dot) : "";
+    n = ext && ext.length <= 16 && ext.length + 1 < 120 ? n.slice(0, 120 - ext.length) + ext : n.slice(0, 120);
+  }
+  return n || "attachment";
+}
+
 // The board's requests: link/PROTOCOL.md v3, for its own project only.
 function allowed(project, method, path) {
   if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
   const p = path === "/" ? [] : path.slice(1).split("/");
   if (p.some(s => s === "" || s === "." || s === "..")) return false;
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
-  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*") || is("api", "p", project, "changes", "*");
+  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*") || is("api", "p", project, "chat", "*", "files", "*", "b64") || is("api", "p", project, "changes", "*");
   if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat")
     || is("api", "p", project, "kickoff") || is("api", "p", project, "land") || is("api", "p", project, "merge")
     || is("api", "p", project, "manager") || is("api", "p", project, "lander") || is("api", "p", project, "skip")
@@ -1744,8 +1878,8 @@ function allowedAll(method, path) {
   if (p.some(s => s === "" || s === "." || s === "..")) return false;
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
   if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects")
-    || is("api", "all", "state") || is("api", "all", "chat")
-    || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "changes", "*");
+    || is("api", "all", "state") || is("api", "all", "chat") || is("api", "all", "chat", "files", "*", "b64")
+    || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "chat", "*", "files", "*", "b64") || is("api", "p", "*", "changes", "*");
   if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
     || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
     || is("api", "all", "owner", "enroll") || is("api", "all", "owner", "enroll", "challenge")
@@ -1772,6 +1906,10 @@ async function start() {
   $("#emptyOpen").onclick = () => setPane(true);
   $("#showCode").onclick = () => { const d = $("#codeDialog"); if (d && d.showModal) d.showModal(); else setPane(true); };
   $("#codeClose").onclick = () => $("#codeDialog").close();
+  $("#artClose").onclick = closeArtifact;
+  $("#artDl").onclick = () => { if (artState) triggerDownload(artState.name, artState.bytes); };
+  $("#artDialog").addEventListener("close", closeArtifact);
+  $("#artDialog").addEventListener("click", e => { if (e.target === $("#artDialog")) closeArtifact(); });
   applyLook(lookNow());
   $("#look").onclick = e => { const b = e.target.closest("[data-look]"); if (!b) return; try { localStorage.setItem("loader-look", b.dataset.look); } catch {} applyLook(b.dataset.look); };
   $("#closeIt").onclick = () => { if (current) current.close(); };
