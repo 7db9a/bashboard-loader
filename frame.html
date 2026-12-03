@@ -46,6 +46,7 @@
     });
     window.DASH_LOADER = Object.freeze({
       v: 1, ownerName: d.owner, project: d.project, user: d.user,
+      all: !!d.all, path: typeof d.path === "string" ? d.path : "/",
       request: (method, path, body) => new Promise((ok, no) => {
         const id = ++next;
         waiting.set(id, { ok, no });
@@ -55,7 +56,7 @@
       // the credential back. The server issued the challenge and verifies the result.
       owner: Object.freeze({ get: owner("get"), create: owner("create") }),
       band: () => port.postMessage({ v: 1, t: "band" }), // the page draws its own top band, with room for the loader's opener
-
+      go: path => port.postMessage({ v: 1, t: "go", path }), // All-boards channel: fetch path and mount a fresh frame
     });
     document.open(); document.write(d.html); document.close();
   });

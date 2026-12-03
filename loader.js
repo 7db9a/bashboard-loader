@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.3.1";
+const VERSION = "2.4.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -439,7 +439,8 @@ async function markTwice(secret) {
 async function rememberBoard(x) {
   const k = x.invite.owner_id + "/" + x.invite.project_id;
   accepted[k] = { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name,
-    project: x.seal.project_name, via: x.seal.via, vouchFrom: x.seal.vouch_from || "" };
+    project: x.seal.project_name, via: x.seal.via, vouchFrom: x.seal.vouch_from || "",
+    all: x.seal.project_name === "All boards" };
   await dbPut("kv", "acceptedBoards", accepted);
 }
 
@@ -719,7 +720,7 @@ function socket() {
 const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
-const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added"]);
+const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added", "all"]);
 const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
 const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
 class Channel {
@@ -810,6 +811,8 @@ class Channel {
     } else if (f.t === "pending" || f.t === "ready") {
       this.state = f.t; this.phase = "up"; clearTimeout(this.timer); this.settle();
       this.board.update(); this.pump();
+    } else if (f.t === "all" && typeof f.project_id === "string" && /^[0-9a-f]{32}$/.test(f.project_id)) {
+      this.board.upgradeToAll(f.project_id, typeof f.owner_name === "string" && f.owner_name ? f.owner_name : this.board.owner);
     } else if (f.t === "error" && f.id === undefined) this.end(f.code);
     else if (f.t === "res" || f.t === "cont") this.piece(f);
     else this.deliver(f.id, f);
@@ -1010,10 +1013,11 @@ function ownerCeremony(board, d) {
     return reply(false, { error: "unsupported", message: "The loader has no confirmation dialog." });
   ownerPending = { board, id: d.id, reply };
   title.textContent = d.kind === "create" ? "Add a passkey" : "Confirm it's you";
+  const scopeLabel = board.all ? `All boards · Owner (${board.owner})` : `${board.project} · ${board.owner}`;
   body.replaceChildren(
     h("p", {}, d.kind === "create"
-      ? `Add a passkey to this browser for ${board.project} · ${board.owner}.`
-      : `Act as the owner of ${board.project} · ${board.owner} for this action.`),
+      ? `Add a passkey to this browser for ${scopeLabel}.`
+      : `Act as the owner of ${scopeLabel} for this action.`),
     h("p", { className: "hint" }, "Your browser will ask for your fingerprint, face or PIN."));
   go.textContent = d.kind === "create" ? "Create passkey" : "Use passkey";
   go.disabled = false;
@@ -1078,6 +1082,9 @@ class Board {
   constructor(invite) {
     Object.assign(this, { ownerID: invite.owner_id, projectID: invite.project_id, owner: invite.seal.owner_name,
       project: invite.seal.project_name, via: invite.seal.via, shared: invite.shared, vouchFrom: invite.seal.vouch_from || "", twice: invite.twice });
+    this.all = !!(invite.all || invite.seal.project_name === "All boards");
+    this.path = "/";
+    this.pageProject = this.all ? "" : this.project;
     this.key = this.ownerID + "/" + this.projectID;
     this.status = h("p", { className: "status" });
     this.box = h("div", { className: "codebox" });
@@ -1154,7 +1161,45 @@ class Board {
     const mc = new MessageChannel();
     this.port = mc.port1;
     this.port.onmessage = m => this.fromPage(m.data);
-    e.source.postMessage({ v: 1, t: "page", owner: this.owner, project: this.project, user: name, html: this.html }, "*", [mc.port2]);
+    e.source.postMessage({
+      v: 1, t: "page", owner: this.owner,
+      project: this.all ? this.pageProject : this.project,
+      all: this.all, path: this.path || "/",
+      user: name, html: this.html
+    }, "*", [mc.port2]);
+  }
+  async go(path) {
+    if (!this.all || typeof path !== "string") return;
+    if (path !== "/" && !/^\/p\/[A-Za-z0-9_-]{1,64}$/.test(path)) return;
+    const ch = this.ch;
+    if (!ch || ch.over || ch.state !== "ready") return;
+    const r = await ch.request("GET", path).catch(() => null);
+    if (!r || ch.over || r.status !== 200 || !/^text\/html/.test(r.type || "")) return;
+    this.path = path;
+    this.pageProject = path === "/" ? "" : path.slice(3);
+    this.html = r.body;
+    this.boots = 0;
+    this.frame();
+    renderBoards();
+  }
+  async upgradeToAll(projectID, ownerName) {
+    const wasCurrent = current === this;
+    const owner = ownerName || this.owner;
+    const key = this.ownerID + "/" + projectID;
+    await rv("POST", "/v2/invites/accept", { owner_id: this.ownerID, project_id: projectID }).catch(() => {});
+    accepted[key] = {
+      ownerID: this.ownerID, projectID, owner,
+      project: "All boards", via: "upgrade", vouchFrom: "", all: true,
+    };
+    try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
+    const existing = boards.get(key);
+    const b = existing || new Board({
+      owner_id: this.ownerID, project_id: projectID, shared: true, twice: false, all: true,
+      seal: { owner_id: this.ownerID, project_id: projectID, owner_name: owner, project_name: "All boards", via: "upgrade" },
+    });
+    if (!existing) b.reconnect(true);
+    if (wasCurrent || !current) show(b);
+    await this.forget();
   }
   tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
   sendEnroll() {
@@ -1167,16 +1212,18 @@ class Board {
     const port = this.port, ch = this.ch;
     if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); this.tell(); this.sendEnroll(); return; }
     if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
+    if (d && d.v === 1 && d.t === "go" && this.all) return this.go(d.path);
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
-    if (!allowed(this.project, d.method, d.path) || (d.body !== undefined && typeof d.body !== "string"))
+    const okPath = this.all ? allowedAll(d.method, d.path) : allowed(this.project, d.method, d.path);
+    if (!okPath || (d.body !== undefined && typeof d.body !== "string"))
       return reply({ status: 403, type: "application/json", body: '{"error":"not-allowed"}' });
     if (!ch || ch.over || ch.state !== "ready") return port.postMessage({ v: 1, t: "gone", id: d.id, code: (ch && ch.code) || "reconnecting" });
     ch.request(d.method, d.path, d.body).then(reply, e => port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
   gone(code, rv) {
     this.boots = 0; this.code = code; this.rv = rv && code !== "network";
-    if (code === "removed" || code === "device-removed") return this.forget();
+    if (code === "removed" || code === "device-removed" || code === "upgraded") return this.forget();
     if (this.closed) return this.frameDrop();
     const again = AGAIN.has(code);
     if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`;
@@ -1310,7 +1357,7 @@ async function showInvites() {
   const qrKeys = await qrHandleReceived(j.received || []);
   const acceptedNow = (j.received || []).filter(i => i.state === "accepted");
   let changed = false;
-  for (const k of Object.keys(accepted)) if (!acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
+  for (const k of Object.keys(accepted)) if (!accepted[k]?.all && !acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
   if (changed) await dbPut("kv", "acceptedBoards", accepted);
   await ensureCode();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
@@ -1682,9 +1729,32 @@ function allowed(project, method, path) {
   if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat")
     || is("api", "p", project, "kickoff") || is("api", "p", project, "land") || is("api", "p", project, "merge")
     || is("api", "p", project, "manager") || is("api", "p", project, "lander") || is("api", "p", project, "skip")
+    || is("api", "p", project, "pause") || is("api", "p", project, "continue")
     || is("api", "p", project, "owner", "challenge") || is("api", "p", project, "owner", "stepup")
     || is("api", "p", project, "owner", "enroll", "challenge") || is("api", "p", project, "owner", "enroll");
   return method === "DELETE" && is("api", "p", project, "notes", "*");
+}
+
+// All-boards owner channel allowlist: separate from allowed() so board channels stay one-board.
+function allowedAll(method, path) {
+  if (typeof path !== "string") return false;
+  if (path === "/api/projects?counts=1") path = "/api/projects";
+  else if (/[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
+  const p = path === "/" ? [] : path.slice(1).split("/");
+  if (p.some(s => s === "" || s === "." || s === "..")) return false;
+  const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
+  if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects")
+    || is("api", "all", "state") || is("api", "all", "chat")
+    || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "changes", "*");
+  if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
+    || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
+    || is("api", "all", "owner", "enroll") || is("api", "all", "owner", "enroll", "challenge")
+    || is("api", "p", "*", "notes") || is("api", "p", "*", "notes", "*") || is("api", "p", "*", "chat")
+    || is("api", "p", "*", "kickoff") || is("api", "p", "*", "land") || is("api", "p", "*", "merge")
+    || is("api", "p", "*", "manager") || is("api", "p", "*", "lander") || is("api", "p", "*", "skip")
+    || is("api", "p", "*", "pause") || is("api", "p", "*", "continue")
+    || is("api", "p", "*", "owner", "challenge") || is("api", "p", "*", "owner", "stepup");
+  return method === "DELETE" && is("api", "p", "*", "notes", "*");
 }
 
 async function start() {
