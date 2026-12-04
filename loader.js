@@ -638,7 +638,7 @@ function redactPlaneDirectory(dir, { boardsMap, pool, activeBoard }) {
     const st = boardLiveStatus(live, pool);
     return {
       owner_id: b.owner_id,
-      project_id: b.project_id,
+      project_id: b.access_tier === "all_lease" ? null : b.project_id,
       remote_project: b.remote_project,
       label: b.label || b.remote_project,
       access_tier: b.access_tier,
@@ -649,7 +649,7 @@ function redactPlaneDirectory(dir, { boardsMap, pool, activeBoard }) {
   });
   const active = activeBoard ? {
     owner_id: activeBoard.ownerID,
-    project_id: activeBoard.projectID,
+    project_id: activeBoard.all ? null : activeBoard.projectID,
     project: activeBoard.all ? activeBoard.pageProject : activeBoard.project,
     path: activeBoard.path || "/",
     all: !!activeBoard.all,
@@ -749,12 +749,17 @@ async function switchServerFromFrame(ownerId, target) {
     });
     if (a.accessTier) b.accessTier = a.accessTier;
   }
-  b.hibernated = false;
-  if (b === current && b.all && b.ch && !b.ch.over && b.ch.state === "ready") {
-    if (b.path !== v.path) await b.go(v.path);
+  const sameLoaded = b.all ? (b.path === v.path && !!b.html && !!b.iframe) : (!!b.html && !!b.iframe);
+  const ready = !!(b.ch && !b.ch.over && b.ch.state === "ready");
+  if (b === current && b.all && ready) {
+    if (!sameLoaded) {
+      const ok = await b.go(v.path);
+      if (!ok) throw new Failure("not-found");
+    }
     return;
   }
-  if (b.all) {
+  b.hibernated = false;
+  if (!ready && b.all) {
     b.path = v.path;
     b.pageProject = v.path === "/" ? "" : v.path.slice(3);
   }
@@ -762,9 +767,12 @@ async function switchServerFromFrame(ownerId, target) {
   if (!b.ch || b.ch.over) {
     b.html = null;
     b.reconnect(true);
-  } else if (b.all && b.ch.state === "ready") {
-    await b.go(v.path);
-  } else if (!b.html && b.ch.state === "ready") {
+  } else if (b.all && ready) {
+    if (!sameLoaded) {
+      const ok = await b.go(v.path);
+      if (!ok) throw new Failure("not-found");
+    }
+  } else if (!b.html && ready) {
     b.load();
   }
   if (isPhone()) closePane();
@@ -1470,6 +1478,10 @@ class Board {
   }
   async attempt() {
     if (this.closed) return null;
+    if (this !== current && channelPool.size >= channelPool.max && !channelPool.has(this.key)) {
+      this.hibernate();
+      return null;
+    }
     this.hibernated = false;
     const evicted = channelPool.admit(this.key, current ? current.key : this.key);
     for (const ek of evicted) {
@@ -1588,18 +1600,19 @@ class Board {
     }
   }
   async go(path) {
-    if (!this.all || typeof path !== "string") return;
-    if (path !== "/" && !/^\/p\/[A-Za-z0-9_-]{1,64}$/.test(path)) return;
+    if (!this.all || typeof path !== "string") return false;
+    if (path !== "/" && !/^\/p\/[A-Za-z0-9_-]{1,64}$/.test(path)) return false;
     const ch = this.ch;
-    if (!ch || ch.over || ch.state !== "ready") return;
+    if (!ch || ch.over || ch.state !== "ready") return false;
     const r = await ch.request("GET", path).catch(() => null);
-    if (!r || ch.over || r.status !== 200 || !/^text\/html/.test(r.type || "")) return;
+    if (!r || ch.over || r.status !== 200 || !/^text\/html/.test(r.type || "")) return false;
     this.path = path;
     this.pageProject = path === "/" ? "" : path.slice(3);
     this.html = r.body;
     this.boots = 0;
     this.frame();
     renderBoards();
+    return true;
   }
   async upgradeToAll(projectID, ownerName) {
     const wasCurrent = current === this;
@@ -1646,7 +1659,7 @@ class Board {
       return;
     }
     if (d && d.v === 1 && d.t === "download" && Number.isInteger(d.id)) {
-      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "download-result", id: d.id, ok: true } : { v: 1, t: "download-result", id: d.id, ok: false, error });
+      const done = (ok, error) => this.port === port && !this.closed && port.postMessage(ok ? { v: 1, t: "download-result", id: d.id, ok: true } : { v: 1, t: "download-result", id: d.id, ok: false, error });
       if (this !== current) return done(false, "not-active");
       const bytes = d.bytes instanceof Uint8Array ? d.bytes : d.bytes instanceof ArrayBuffer ? new Uint8Array(d.bytes) : null;
       if (!bytes || bytes.byteLength < 1) return done(false, "bad-bytes");
@@ -1655,7 +1668,7 @@ class Board {
       return;
     }
     if (d && d.v === 1 && d.t === "view-pdf" && Number.isInteger(d.id)) {
-      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "view-pdf-result", id: d.id, ok: true } : { v: 1, t: "view-pdf-result", id: d.id, ok: false, error });
+      const done = (ok, error) => this.port === port && !this.closed && port.postMessage(ok ? { v: 1, t: "view-pdf-result", id: d.id, ok: true } : { v: 1, t: "view-pdf-result", id: d.id, ok: false, error });
       if (this !== current) return done(false, "not-active");
       const bytes = d.bytes instanceof Uint8Array ? d.bytes : d.bytes instanceof ArrayBuffer ? new Uint8Array(d.bytes) : null;
       if (!bytes || bytes.byteLength < 1) return done(false, "bad-bytes");
@@ -1665,7 +1678,7 @@ class Board {
       return;
     }
     if (d && d.v === 1 && d.t === "open-html" && Number.isInteger(d.id)) {
-      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "open-html-result", id: d.id, ok: true } : { v: 1, t: "open-html-result", id: d.id, ok: false, error });
+      const done = (ok, error) => this.port === port && !this.closed && port.postMessage(ok ? { v: 1, t: "open-html-result", id: d.id, ok: true } : { v: 1, t: "open-html-result", id: d.id, ok: false, error });
       if (this !== current) return done(false, "not-active");
       if (typeof d.text !== "string") return done(false, "bad-html");
       const bytes = new TextEncoder().encode(d.text);
@@ -1780,7 +1793,7 @@ function show(b) {
   if (ownerPending && ownerPending.board !== b) ownerCancel(ownerPending.board, ownerPending.id);
   if (artState && artState.board !== b) closeArtifact();
   current = b;
-  if (b) { b.hibernated = false; channelPool.touch(b.key); }
+  if (b && ((b.ch && !b.ch.over) || channelPool.has(b.key))) channelPool.touch(b.key);
   for (const x of boards.values()) x.el.hidden = x !== b;
   if (b) $("#title").textContent = `${b.project} · ${b.owner}`; else $("#title").innerHTML = BRAND_HTML;
   $("#empty").hidden = !!b || !session;

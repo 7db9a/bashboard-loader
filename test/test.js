@@ -155,10 +155,10 @@
       // Redaction: owner_key, rendezvous_url, all_project_id must NEVER appear in DASH_LOADER.plane() snapshot.
       const pool = new ChannelPool(3, 300000);
       pool.admit(srvA + "/" + pidAll, srvA + "/" + pidAll, 1000);
-      const snap = redactPlaneDirectory(dir, { boardsMap: new Map(), pool, activeBoard: null });
+      const snap = redactPlaneDirectory(dir, { boardsMap: new Map(), pool, activeBoard: { ownerID: srvA, projectID: pidAll, all: true, pageProject: "gpu-cluster", path: "/p/gpu-cluster" } });
       const snapStr = JSON.stringify(snap);
       eq("plane redaction: no owner_key leaked", snapStr.includes(secretOwnerKeyA) || snapStr.includes(secretOwnerKeyB) || snapStr.includes("owner_key"), false);
-      eq("plane redaction: no rendezvous_url or all_project_id leaked", snapStr.includes("rendezvous_url") || snapStr.includes("all_project_id"), false);
+      eq("plane redaction: no rendezvous_url or all_project_id leaked", snapStr.includes("rendezvous_url") || snapStr.includes("all_project_id") || snapStr.includes(pidAll), false);
       eq("plane redaction: server B tier is mixed (board_lease + guest)", snap.servers.find(s => s.owner_id === srvB).access_tier, "mixed");
 
       // N=3 LRU channel pool eviction and 5m idle TTL.
