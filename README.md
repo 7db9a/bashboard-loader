@@ -149,10 +149,10 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `e8d394ed3f535d1470f58f92408455bc9e383ee6f0d4dd07eee395873069bfda` |
-| `loader.js` | `15c0d9549c98050157871f244acc1b53d94dbdc24fb09bd5d4a0b0ae5868aed7` |
+| `index.html` | `6ff3b56e6bb17e1bed933f628f90352712e63dc4d6be0da64ae217982de8f460` |
+| `loader.js` | `58b96c088da3bd0c46e63b694acfda03c6f6ed3b906fe31d318251c82f6df2ca` |
 | `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
-| `frame.html` | `1da773b2aac4fe1883984b637255f44a397df91f87364f4cc7d79db1807acc85` |
+| `frame.html` | `2a9133807db5a3eae79249db05034ec00a14f9fb12ee1fcb28363d52977e9a56` |
 | `sw.js` | `0f081c2568fcb915cb0c422e9f515a6bdbdd538e54587dfda76e716792b63e1f` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
@@ -264,7 +264,7 @@ Between `frame.html` and the loader, over the port, every message carries `v: 1`
 | From | Message |
 | --- | --- |
 | frame → loader (window) | `{t: "boot"}`, once |
-| loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port; since 2.5.0 also `{v: 1, t: "preview", html}` (one-shot HTML preview fallback, no port) |
+| loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port; since 2.5.0 also `{v: 1, t: "preview", html}` (one-shot HTML preview, no port) |
 | frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}`; since 2.4.0 `{v: 1, t: "download", id, name, bytes}` and `{v: 1, t: "view-pdf", id, name, bytes}`; since 2.5.0 `{v: 1, t: "open-html", id, name, text}` |
 | loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}`; since 2.4.0 `{v: 1, t: "download-result", id, ok, error?}` and `{v: 1, t: "view-pdf-result", id, ok, error?}`; since 2.5.0 `{v: 1, t: "open-html-result", id, ok, error?}` |
 

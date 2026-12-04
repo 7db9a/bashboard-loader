@@ -1824,17 +1824,15 @@ const HTML_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-
 const HTML_PREVIEW_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
 function injectHtmlCsp(raw) {
   const text = String(raw || "").replace(/^\uFEFF/, "");
-  const headMatch = /^(?:[\s]|<!--[\s\S]*?-->)*(?:<!doctype\b[^>]*>(?:[\s]|<!--[\s\S]*?-->)*)?(?:<html\b[^>]*>(?:[\s]|<!--[\s\S]*?-->)*)?<head\b[^>]*>/i.exec(text);
-  if (headMatch) return text.slice(0, headMatch[0].length) + HTML_PREVIEW_META + text.slice(headMatch[0].length);
-  const docMatch = /^(?:[\s]|<!--[\s\S]*?-->)*<!doctype\b[^>]*>(?:(?:[\s]|<!--[\s\S]*?-->)*<html\b[^>]*>)?/i.exec(text);
-  if (docMatch) return text.slice(0, docMatch[0].length) + HTML_PREVIEW_META + text.slice(docMatch[0].length);
+  const doctype = /^\s*<!doctype\s+html\s*>/i.exec(text);
+  if (doctype) return doctype[0] + HTML_PREVIEW_META + text.slice(doctype[0].length);
   return HTML_PREVIEW_META + text;
 }
 function teardownArtifactFrames() {
   const body = $("#artBody");
   if (!body) return;
   for (const ifr of body.querySelectorAll("iframe")) {
-    try { ifr.setAttribute("srcdoc", ""); ifr.src = "about:blank"; ifr.remove(); } catch {}
+    try { ifr.removeAttribute("srcdoc"); ifr.src = "about:blank"; ifr.remove(); } catch {}
   }
 }
 function closeArtifact() {
@@ -1985,7 +1983,7 @@ async function start() {
   $("#artClose").onclick = closeArtifact;
   $("#artToggle").onclick = () => { if (artState && artState.kind === "html") { artState.rendered = !artState.rendered; renderHtmlArtifact(); } };
   $("#artDl").onclick = () => { if (artState) triggerDownload(artState.name, artState.bytes); };
-  $("#artDialog").addEventListener("close", closeArtifact);
+  $("#artDialog").addEventListener("close", () => { if (!$("#artDialog").open) closeArtifact(); });
   $("#artDialog").addEventListener("click", e => { if (e.target === $("#artDialog")) closeArtifact(); });
   applyLook(lookNow());
   $("#look").onclick = e => { const b = e.target.closest("[data-look]"); if (!b) return; try { localStorage.setItem("loader-look", b.dataset.look); } catch {} applyLook(b.dataset.look); };

@@ -16,7 +16,7 @@
   const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map();
   addEventListener("message", e => {
     const d = e.data;
-    // One-shot sandboxed HTML preview fallback (when SW is unavailable): no MessagePort, no DASH_LOADER.
+    // One-shot sandboxed HTML preview: no MessagePort, no DASH_LOADER.
     if (!port && e.source === parent && d && d.v === 1 && d.t === "preview" && typeof d.html === "string") {
       port = true;
       document.open(); document.write(d.html); document.close();
