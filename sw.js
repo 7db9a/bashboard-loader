@@ -3,7 +3,7 @@
 // network), and leaves every other request alone (the rendezvous, the boards' channels:
 // never cached). A new release changes VERSION here, so the browser installs the new
 // files all at once.
-const VERSION = "2.5.0";
+const VERSION = "2.5.1";
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "manifest.webmanifest", "icon.svg"];
 const MAX_ARTIFACT = 5 * 1024 * 1024, ART_TTL = 5 * 60 * 1000, MAX_ARTIFACTS = 8;
 const artifacts = new Map();

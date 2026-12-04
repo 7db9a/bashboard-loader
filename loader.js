@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.5.0";
+const VERSION = "2.5.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -966,7 +966,7 @@ const SAY = {
   "no-route": "No route to @'s machine: neither a direct path nor the relay (TURN) got through. The network here, or @'s, may block it.",
   handshake: "The secure handshake with @'s machine failed. Reconnect; if it keeps failing, tell @.",
   "owner-gone": "@'s machine went offline while connecting.",
-  "owner-refused": "@'s machine turned the connection down: it may have too many open, or no longer share this board with you.",
+  "owner-refused": "@'s machine refused this connection: access to this board may have changed, been upgraded, or been removed.",
   "too-many-sockets": "This account has too many loaders open. Close one, then Reconnect.",
   unproven: "The connection ended before @'s machine proved itself. Reconnect; if this keeps happening, someone may be tampering with the connection: tell @.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
@@ -974,7 +974,7 @@ const SAY = {
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
-let current = null, invites = [], accepted = {};
+let current = null, invites = [], accepted = {}, lastRefusedInvites = 0;
 
 // ---------------------------------------------------------------- the owner ceremony (top level)
 // The board's frame has an opaque origin, so it cannot run WebAuthn. It asks the loader (this
@@ -1297,6 +1297,10 @@ class Board {
     this.boots = 0; this.code = code; this.rv = rv && code !== "network";
     if (code === "removed" || code === "device-removed" || code === "upgraded") return this.forget();
     if (this.closed) return this.frameDrop();
+    if (code === "owner-refused" && Date.now() - lastRefusedInvites > 15000) {
+      lastRefusedInvites = Date.now();
+      showInvites();
+    }
     const again = AGAIN.has(code);
     if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`;
     else if (!again || queue.busy !== this) this.say();
@@ -1304,7 +1308,7 @@ class Board {
     renderBoards();
   }
   retrying(ms) {
-    const s = Math.round(ms / 1000), full = ["too-many-calls", "owner-refused"].includes(this.code);
+    const s = Math.round(ms / 1000), full = this.code === "too-many-calls";
     if (!this.html) { this.frameDrop(); this.box.replaceChildren(); this.el.classList.remove("alarm"); }
     this.status.textContent = full ? `Waiting for ${this.owner}'s machine to free a slot… (trying again in ${s} s)` : `${say(this.code, this.owner)} Trying again in ${s} s.`;
     renderBoards();
