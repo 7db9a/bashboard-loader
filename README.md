@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.5.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.6.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -149,15 +149,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `79e1612901ea8cd8b46257c5e33afff19c6343862be045e5e7ebe4c45298cd82` |
-| `loader.js` | `484b916084a01d21026d2d117c59828e9ef47401b21b64fdfad9fdcaa74a1a6c` |
+| `index.html` | `b639f34607479dcde88e6ace594065a3b1816a3d7dad821cf14c80dfe1c4a3ed` |
+| `loader.js` | `d9f62d60f6eef9ae23ee3bea5614f71e5ca61053040babfefc08936691860ed4` |
 | `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
-| `frame.html` | `2a9133807db5a3eae79249db05034ec00a14f9fb12ee1fcb28363d52977e9a56` |
-| `sw.js` | `e411cdca57240d1e4c589309ef8ecf9252dc8ad21b00540c6093166e482a271c` |
+| `frame.html` | `f77aba79bf3a6c0168c9622a4abc83d186d9befcb7986714e8802f864fb689ed` |
+| `sw.js` | `28913f7f1451130747c9e81cd4a422620caac9861fa6206536cfbb3d401a8e8a` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `6af2f362266347ee797df9b3916457748444562452ece5b53670be926c1e6b89` |
+| `test/test.js` | `6342e39ec3973d12dd593d58aaa63bdf92bf5289f40fcf595ed794e5fd410a71` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -288,6 +288,27 @@ decides whether the device may do each one: the loader never grants an owner act
 
 The guest channel itself (the binding, frames, pieces, adding devices) is specified in
 the bashboard's `link/PROTOCOL.md`; `loader.js` implements it.
+
+## Multi-host directory & LRU channel pool (2.6.0)
+
+- **IndexedDB directory:** Alongside `acceptedBoards` and `pins`, the loader maintains a
+  unified multi-host directory (`directory` in `kv`) of pinned servers (`servers[]`) and
+  boards (`boards[]`, including projects discovered via `/api/projects?counts=1` on
+  All-boards leases, per-board owner leases, and guest boards), reusing this browser's
+  existing non-extractable device key with zero migration loss.
+- **LRU channel pool (`N = 3`, 5-minute idle TTL):** At most 3 warm WebRTC DataChannels
+  stay open simultaneously across servers/boards. Opening a 4th evicts the least-recently-used
+  idle channel cleanly with `bye`, and any non-active channel idle for 5 minutes is closed
+  cleanly. Switching back to an evicted or cold server redials directly on demand without
+  requiring any hub server to be online.
+- **Strict per-server frame isolation & scoped `DASH_LOADER.plane()`:** Each server's board
+  page runs in its own sandboxed `frame.html` (`sandbox="allow-scripts"`) bound to its own
+  `MessagePort`. `DASH_LOADER.plane()` returns a read-only, strictly redacted snapshot
+  (server labels, tiers, online/warm status, and board list — never `owner_key`, private
+  keys, tokens, or other servers' channels/ports), and `DASH_LOADER.switchServer(ownerId,
+  pathOrProject)` validates the target strictly against known directory entries and rejects
+  stale or non-active frame requests. Zero-GM users holding only per-board leases and/or
+  guest boards get the same direct switching without needing an All-boards lease.
 
 ## Keys, codes and pins
 

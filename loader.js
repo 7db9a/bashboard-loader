@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.5.1";
+const VERSION = "2.6.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -439,10 +439,335 @@ async function markTwice(secret) {
 }
 async function rememberBoard(x) {
   const k = x.invite.owner_id + "/" + x.invite.project_id;
+  const prev = accepted[k];
+  const isAll = !!(x.all || x.seal.project_name === "All boards");
   accepted[k] = { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name,
     project: x.seal.project_name, via: x.seal.via, vouchFrom: x.seal.vouch_from || "",
-    all: x.seal.project_name === "All boards" };
+    all: isAll, accessTier: isAll ? "all_lease" : ((prev && prev.accessTier) || "guest") };
   await dbPut("kv", "acceptedBoards", accepted);
+  await syncDirectory();
+}
+
+// ---------------------------------------------------------------- multi-host directory & LRU channel pool (2.6.0)
+// The outer loader shell maintains a unified directory of servers & boards in IndexedDB
+// ("directory" in kv) and an LRU pool of up to POOL_MAX = 3 warm WebRTC DataChannels
+// (idle TTL = 5 minutes). Each server's board page runs in its own sandboxed frame and
+// receives only a strictly redacted snapshot via DASH_LOADER.plane().
+const POOL_MAX = 3, POOL_IDLE_MS = 5 * 60 * 1000;
+let directory = { version: 1, servers: [], boards: [] };
+const discoveredProjects = new Map(); // ownerID -> string[]
+
+class ChannelPool {
+  constructor(max = POOL_MAX, idleMs = POOL_IDLE_MS) {
+    this.max = max; this.idleMs = idleMs; this.entries = new Map();
+  }
+  get size() { return this.entries.size; }
+  has(key) { return this.entries.has(key); }
+  keys() { return [...this.entries.keys()]; }
+  clear() { this.entries.clear(); }
+  remove(key) { this.entries.delete(key); }
+  touch(key, now = Date.now()) {
+    if (!key) return;
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, now);
+  }
+  admit(key, activeKey, now = Date.now()) {
+    this.touch(key, now);
+    const evicted = [];
+    while (this.entries.size > this.max) {
+      let victim = null;
+      for (const k of this.entries.keys()) {
+        if (k !== key && k !== activeKey) { victim = k; break; }
+      }
+      if (!victim) break;
+      this.entries.delete(victim);
+      evicted.push(victim);
+    }
+    return evicted;
+  }
+  pruneIdle(activeKey, now = Date.now()) {
+    const expired = [];
+    for (const [k, last] of [...this.entries.entries()]) {
+      if (k !== activeKey && now - last >= this.idleMs) {
+        this.entries.delete(k);
+        expired.push(k);
+      }
+    }
+    return expired;
+  }
+}
+const channelPool = new ChannelPool(POOL_MAX, POOL_IDLE_MS);
+
+function normalizeDirectory(raw) {
+  const servers = Array.isArray(raw && raw.servers) ? raw.servers.filter(s => s && typeof s.owner_id === "string") : [];
+  const boardsArr = Array.isArray(raw && raw.boards) ? raw.boards.filter(b => b && typeof b.owner_id === "string" && typeof b.project_id === "string") : [];
+  return { version: 1, servers, boards: boardsArr };
+}
+
+function syncDirectoryFromState(prevDir, { accepted: accMap, pins, boardsMap, discovered, rendezvousUrl, now }) {
+  const prev = normalizeDirectory(prevDir);
+  const nowIso = typeof now === "string" ? now : new Date(now || Date.now()).toISOString();
+  const prevServers = new Map(prev.servers.map(s => [s.owner_id, s]));
+  const prevBoards = new Map(prev.boards.map(b => [b.owner_id + "/" + b.project_id + "/" + (b.remote_project || ""), b]));
+  const pinMap = new Map((pins || []).filter(p => p && p.ownerID).map(p => [p.ownerID, p]));
+
+  const srvMap = new Map();
+  const brdMap = new Map();
+  const ensureServer = (ownerID, label, lastSeen) => {
+    const old = prevServers.get(ownerID);
+    const pin = pinMap.get(ownerID);
+    let s = srvMap.get(ownerID);
+    if (!s) {
+      s = {
+        owner_id: ownerID,
+        owner_key: (pin && pin.key) || (old && old.owner_key) || "",
+        label: label || (pin && pin.ownerName) || (old && old.label) || shortID(ownerID),
+        rendezvous_url: (old && old.rendezvous_url) || rendezvousUrl || DASH,
+        has_all_lease: false,
+        all_project_id: null,
+        last_seen: lastSeen || (old && old.last_seen) || nowIso,
+      };
+      srvMap.set(ownerID, s);
+    } else {
+      if (label && (!s.label || s.label === shortID(ownerID))) s.label = label;
+      if (lastSeen && (!s.last_seen || lastSeen > s.last_seen)) s.last_seen = lastSeen;
+    }
+    return s;
+  };
+
+  const sources = [];
+  for (const [k, a] of Object.entries(accMap || {})) {
+    if (!a || !a.ownerID || !a.projectID) continue;
+    sources.push({ key: k, ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project,
+      all: !!(a.all || a.project === "All boards"), accessTier: a.accessTier || (a.all ? "all_lease" : "guest") });
+  }
+  for (const b of (boardsMap ? boardsMap.values() : [])) {
+    if (!b || b.closed) continue;
+    const idx = sources.findIndex(x => x.key === b.key);
+    const entry = { key: b.key, ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project,
+      all: !!b.all, accessTier: b.all ? "all_lease" : (b.accessTier || "guest"), lastSeen: b.lastSeen || null };
+    if (idx >= 0) sources[idx] = { ...sources[idx], ...entry };
+    else sources.push(entry);
+  }
+
+  for (const src of sources) {
+    const s = ensureServer(src.ownerID, src.owner, src.lastSeen);
+    if (src.all) {
+      s.has_all_lease = true;
+      s.all_project_id = src.projectID;
+      const projs = (discovered && discovered.get(src.ownerID)) || [];
+      if (projs.length) {
+        for (const pName of projs) {
+          if (typeof pName !== "string" || !pName) continue;
+          const bk = src.ownerID + "/" + src.projectID + "/" + pName;
+          const oldB = prevBoards.get(bk);
+          brdMap.set(bk, {
+            owner_id: src.ownerID,
+            project_id: src.projectID,
+            remote_project: pName,
+            label: pName,
+            access_tier: "all_lease",
+            last_seen: src.lastSeen || (oldB && oldB.last_seen) || nowIso,
+          });
+        }
+      } else {
+        // Carry forward previously known all_lease boards for this server while offline/cold.
+        for (const pb of prev.boards) {
+          if (pb.owner_id === src.ownerID && pb.access_tier === "all_lease" && pb.remote_project) {
+            const bk = src.ownerID + "/" + src.projectID + "/" + pb.remote_project;
+            brdMap.set(bk, { ...pb, project_id: src.projectID });
+          }
+        }
+      }
+    } else {
+      const bk = src.ownerID + "/" + src.projectID + "/" + src.project;
+      const oldB = prevBoards.get(bk);
+      const tier = src.accessTier === "board_lease" || (oldB && oldB.access_tier === "board_lease") ? "board_lease" : "guest";
+      brdMap.set(bk, {
+        owner_id: src.ownerID,
+        project_id: src.projectID,
+        remote_project: src.project,
+        label: src.project,
+        access_tier: tier,
+        last_seen: src.lastSeen || (oldB && oldB.last_seen) || nowIso,
+      });
+    }
+  }
+
+  return { version: 1, servers: [...srvMap.values()], boards: [...brdMap.values()] };
+}
+
+function boardLiveStatus(b, pool) {
+  if (!b) return { status: "idle", connected: false, warm: false };
+  const ch = b.ch, up = ch && !ch.over;
+  if (up && ch.state === "ready") return { status: "online", connected: true, warm: pool.has(b.key) };
+  if (up || queue.has(b)) return { status: "connecting", connected: false, warm: pool.has(b.key) };
+  if (b.hibernated) return { status: "idle", connected: false, warm: false };
+  if (b.code === "owner-offline" || b.code === "no-answer" || b.code === "owner-gone" || b.code === "shutdown")
+    return { status: "offline", connected: false, warm: false };
+  if (b.code) return { status: "error", connected: false, warm: false };
+  return { status: "idle", connected: false, warm: false };
+}
+
+function redactPlaneDirectory(dir, { boardsMap, pool, activeBoard }) {
+  const norm = normalizeDirectory(dir);
+  const bMap = boardsMap || new Map();
+  const servers = norm.servers.map(s => {
+    const ownedBoards = norm.boards.filter(b => b.owner_id === s.owner_id);
+    const liveList = [...bMap.values()].filter(b => b.ownerID === s.owner_id && !b.closed);
+    const allBoard = liveList.find(b => b.all) || null;
+    const primary = allBoard || liveList.find(b => b.ch && !b.ch.over && b.ch.state === "ready") || liveList[0] || null;
+    const st = boardLiveStatus(primary, pool);
+    const hasBoardLease = ownedBoards.some(b => b.access_tier === "board_lease");
+    const hasGuest = ownedBoards.some(b => b.access_tier === "guest");
+    const access_tier = s.has_all_lease ? "all_lease" : (hasBoardLease && hasGuest ? "mixed" : hasBoardLease ? "board_lease" : "guest");
+    // STRICT REDACTION: never expose owner_key, rendezvous_url, all_project_id, tokens, or keys.
+    return {
+      owner_id: s.owner_id,
+      label: s.label,
+      has_all_lease: !!s.has_all_lease,
+      access_tier,
+      status: st.status,
+      connected: st.connected,
+      warm: liveList.some(b => pool.has(b.key)),
+      last_seen: s.last_seen || null,
+    };
+  });
+  const boardsOut = norm.boards.map(b => {
+    const live = bMap.get(b.owner_id + "/" + b.project_id) || null;
+    const st = boardLiveStatus(live, pool);
+    return {
+      owner_id: b.owner_id,
+      project_id: b.project_id,
+      remote_project: b.remote_project,
+      label: b.label || b.remote_project,
+      access_tier: b.access_tier,
+      status: st.status,
+      connected: st.connected,
+      last_seen: b.last_seen || null,
+    };
+  });
+  const active = activeBoard ? {
+    owner_id: activeBoard.ownerID,
+    project_id: activeBoard.projectID,
+    project: activeBoard.all ? activeBoard.pageProject : activeBoard.project,
+    path: activeBoard.path || "/",
+    all: !!activeBoard.all,
+  } : null;
+  return { version: 1, active, servers, boards: boardsOut, pool: { max: pool.max, active: pool.size } };
+}
+
+function validateSwitchTarget(dir, accMap, boardsMap, ownerId, target) {
+  if (typeof ownerId !== "string" || !/^[0-9a-f]{32}$/.test(ownerId)) return { ok: false, error: "bad-owner" };
+  const norm = normalizeDirectory(dir);
+  const srv = norm.servers.find(s => s.owner_id === ownerId);
+  if (!srv) return { ok: false, error: "unknown-server" };
+
+  let raw = "";
+  if (target !== undefined && target !== null) {
+    if (typeof target !== "string") return { ok: false, error: "bad-target" };
+    raw = target.trim();
+  }
+  if (raw.length > 128 || /[\u0000-\u001f\u007f-\u009f:?#%\\]/.test(raw) || raw.includes("..") || raw.includes("//"))
+    return { ok: false, error: "bad-target" };
+
+  const findAcceptedOrLive = projectID => {
+    const k = ownerId + "/" + projectID;
+    return (boardsMap && boardsMap.has(k)) || (accMap && !!accMap[k]);
+  };
+
+  // 1) Home / root target ("", "/"): requires All-boards lease on this server.
+  if (raw === "" || raw === "/") {
+    if (!srv.has_all_lease || !srv.all_project_id || !findAcceptedOrLive(srv.all_project_id))
+      return { ok: false, error: "no-all-lease" };
+    return { ok: true, ownerID: ownerId, projectID: srv.all_project_id, boardKey: ownerId + "/" + srv.all_project_id, path: "/", all: true };
+  }
+
+  // 2) Path "/p/<project>" or plain project name "<project>".
+  const pMatch = /^\/p\/([A-Za-z0-9_-]{1,64})$/.exec(raw);
+  if (pMatch || /^[A-Za-z0-9_-]{1,64}$/.test(raw)) {
+    // Check if raw is an exact 32-hex project_id in the directory/accepted map first.
+    if (!pMatch && /^[0-9a-f]{32}$/.test(raw) && findAcceptedOrLive(raw)) {
+      const isAll = !!(srv.has_all_lease && srv.all_project_id === raw);
+      return { ok: true, ownerID: ownerId, projectID: raw, boardKey: ownerId + "/" + raw, path: "/", all: isAll };
+    }
+    const projName = pMatch ? pMatch[1] : raw;
+    if (srv.has_all_lease && srv.all_project_id && findAcceptedOrLive(srv.all_project_id)) {
+      return { ok: true, ownerID: ownerId, projectID: srv.all_project_id, boardKey: ownerId + "/" + srv.all_project_id, path: "/p/" + projName, all: true };
+    }
+    const bEntry = norm.boards.find(b => b.owner_id === ownerId && b.remote_project === projName);
+    if (bEntry && findAcceptedOrLive(bEntry.project_id)) {
+      return { ok: true, ownerID: ownerId, projectID: bEntry.project_id, boardKey: ownerId + "/" + bEntry.project_id, path: "/", all: false };
+    }
+    return { ok: false, error: "not-found" };
+  }
+
+  return { ok: false, error: "bad-target" };
+}
+
+async function loadDirectory() {
+  directory = normalizeDirectory(await dbGet("kv", "directory").catch(() => null));
+  return directory;
+}
+
+async function syncDirectory() {
+  const pins = (await dbAll("pins").catch(() => [])).filter(p => p && p.ownerID);
+  directory = syncDirectoryFromState(directory, {
+    accepted, pins, boardsMap: boards, discovered: discoveredProjects, rendezvousUrl: DASH,
+  });
+  try { await dbPut("kv", "directory", directory); } catch {}
+  notifyPlane();
+  return directory;
+}
+
+function buildPlaneSnapshot(activeBoard) {
+  return redactPlaneDirectory(directory, { boardsMap: boards, pool: channelPool, activeBoard: activeBoard || current });
+}
+
+function notifyPlane() {
+  if (current && current.port && !current.closed) current.notifyPlane();
+}
+
+function sweepIdleChannels() {
+  const expired = channelPool.pruneIdle(current ? current.key : null);
+  for (const k of expired) {
+    const b = boards.get(k);
+    if (b && b !== current) b.hibernate();
+  }
+}
+
+async function switchServerFromFrame(ownerId, target) {
+  const v = validateSwitchTarget(directory, accepted, boards, ownerId, target);
+  if (!v.ok) throw new Failure(v.error);
+  let b = boards.get(v.boardKey);
+  if (!b) {
+    const a = accepted[v.boardKey];
+    if (!a) throw new Failure("not-found");
+    b = new Board({
+      owner_id: a.ownerID, project_id: a.projectID, shared: true, twice: false, all: !!a.all,
+      seal: { owner_id: a.ownerID, project_id: a.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom || undefined },
+    });
+    if (a.accessTier) b.accessTier = a.accessTier;
+  }
+  b.hibernated = false;
+  if (b === current && b.all && b.ch && !b.ch.over && b.ch.state === "ready") {
+    if (b.path !== v.path) await b.go(v.path);
+    return;
+  }
+  if (b.all) {
+    b.path = v.path;
+    b.pageProject = v.path === "/" ? "" : v.path.slice(3);
+  }
+  show(b);
+  if (!b.ch || b.ch.over) {
+    b.html = null;
+    b.reconnect(true);
+  } else if (b.all && b.ch.state === "ready") {
+    await b.go(v.path);
+  } else if (!b.html && b.ch.state === "ready") {
+    b.load();
+  }
+  if (isPhone()) closePane();
 }
 
 // ---------------------------------------------------------------- QR / one-time-link invites
@@ -1126,6 +1451,9 @@ class Board {
     Object.assign(this, { ownerID: invite.owner_id, projectID: invite.project_id, owner: invite.seal.owner_name,
       project: invite.seal.project_name, via: invite.seal.via, shared: invite.shared, vouchFrom: invite.seal.vouch_from || "", twice: invite.twice });
     this.all = !!(invite.all || invite.seal.project_name === "All boards");
+    this.accessTier = this.all ? "all_lease" : ((accepted[invite.owner_id + "/" + invite.project_id] && accepted[invite.owner_id + "/" + invite.project_id].accessTier) || "guest");
+    this.hibernated = false;
+    this.lastSeen = null;
     this.path = "/";
     this.pageProject = this.all ? "" : this.project;
     this.key = this.ownerID + "/" + this.projectID;
@@ -1142,6 +1470,12 @@ class Board {
   }
   async attempt() {
     if (this.closed) return null;
+    this.hibernated = false;
+    const evicted = channelPool.admit(this.key, current ? current.key : this.key);
+    for (const ek of evicted) {
+      const eb = boards.get(ek);
+      if (eb && eb !== this && eb !== current) eb.hibernate();
+    }
     if (!this.html) { this.box.replaceChildren(); this.el.classList.remove("alarm"); this.status.textContent = `Connecting to ${this.owner}'s machine…`; }
     renderBoards();
     this.pin = await dbGet("pins", pinKey(this.ownerID));
@@ -1155,7 +1489,10 @@ class Board {
     const ch = this.ch;
     renderBoards();
     if (ch.state === "ready") {
+      channelPool.touch(this.key);
+      this.lastSeen = new Date().toISOString();
       if (!this.pin.matched) { this.pin.matched = true; await dbPut("pins", pinKey(this.ownerID), this.pin); }
+      syncDirectory().catch(() => {});
       retryVouches(this);
       return this.load();
     }
@@ -1178,15 +1515,45 @@ class Board {
     this.box.replaceChildren(); this.update();
   }
   async load(wait = 30000) {
-    if (this.html) { this.status.textContent = ""; return renderBoards(); }
+    if (this.html) { this.status.textContent = ""; notifyPlane(); return renderBoards(); }
     this.status.textContent = "Loading the board…";
     const ch = this.ch;
     let timer;
     const late = new Promise((_, no) => timer = setTimeout(() => no(new Failure("no-page")), wait));
-    const r = await Promise.race([ch.request("GET", "/"), late]).catch(e => { ch.end(e.code || "no-page"); return null; }).finally(() => clearTimeout(timer));
+    const loadPath = this.all && this.path && this.path !== "/" ? this.path : "/";
+    const r = await Promise.race([ch.request("GET", loadPath), late]).catch(e => { ch.end(e.code || "no-page"); return null; }).finally(() => clearTimeout(timer));
     if (!r || ch.over) return;
     if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return ch.end("internal");
     this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
+    if (this.all) this.discoverProjects();
+  }
+  async discoverProjects() {
+    const ch = this.ch;
+    if (!this.all || !ch || ch.over || ch.state !== "ready") return;
+    const r = await ch.request("GET", "/api/projects?counts=1").catch(() => null);
+    if (!r || r.status !== 200 || !r.body) return;
+    try {
+      const j = JSON.parse(r.body);
+      if (j && Array.isArray(j.projects)) {
+        const names = j.projects.map(p => p && typeof p.name === "string" ? p.name : "").filter(Boolean);
+        discoveredProjects.set(this.ownerID, names);
+        await syncDirectory();
+      }
+    } catch {}
+  }
+  hibernate() {
+    this.hibernated = true;
+    queue.drop(this);
+    channelPool.remove(this.key);
+    if (this.ch && !this.ch.over) {
+      this.ch.end("idle");
+    } else {
+      this.ch = null;
+      this.frameDrop();
+      this.html = null;
+      renderBoards();
+      notifyPlane();
+    }
   }
   frame() {
     this.frameDrop();
@@ -1198,18 +1565,27 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) this.port.close(); if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
+  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) { this.port.onmessage = null; this.port.close(); } if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
   booted(e) {
     if (this.port) return this.frame();
     const mc = new MessageChannel();
-    this.port = mc.port1;
-    this.port.onmessage = m => this.fromPage(m.data);
+    const port = this.port = mc.port1;
+    port.onmessage = m => {
+      if (this.port !== port || this.closed) return;
+      this.fromPage(m.data, port);
+    };
     e.source.postMessage({
       v: 1, t: "page", owner: this.owner,
       project: this.all ? this.pageProject : this.project,
       all: this.all, path: this.path || "/",
-      user: name, html: this.html
+      user: name, html: this.html,
+      plane: buildPlaneSnapshot(this),
     }, "*", [mc.port2]);
+  }
+  notifyPlane() {
+    if (this.port && !this.closed) {
+      try { this.port.postMessage({ v: 1, t: "plane", plane: buildPlaneSnapshot(this) }); } catch {}
+    }
   }
   async go(path) {
     if (!this.all || typeof path !== "string") return;
@@ -1232,9 +1608,10 @@ class Board {
     await rv("POST", "/v2/invites/accept", { owner_id: this.ownerID, project_id: projectID }).catch(() => {});
     accepted[key] = {
       ownerID: this.ownerID, projectID, owner,
-      project: "All boards", via: "upgrade", vouchFrom: "", all: true,
+      project: "All boards", via: "upgrade", vouchFrom: "", all: true, accessTier: "all_lease",
     };
     try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
+    await syncDirectory();
     const existing = boards.get(key);
     const b = existing || new Board({
       owner_id: this.ownerID, project_id: projectID, shared: true, twice: false, all: true,
@@ -1251,11 +1628,23 @@ class Board {
     pendingEnroll = null;
     this.port.postMessage({ v: 1, t: "enroll", code });
   }
-  fromPage(d) {
-    const port = this.port, ch = this.ch;
+  fromPage(d, port) {
+    if (this.port !== port || this.closed) return;
+    const ch = this.ch;
     if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); this.tell(); this.sendEnroll(); return; }
     if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
-    if (d && d.v === 1 && d.t === "go" && this.all) return this.go(d.path);
+    if (d && d.v === 1 && d.t === "go" && this.all) { if (this !== current) return; return this.go(d.path); }
+    if (d && d.v === 1 && d.t === "switch-server" && Number.isInteger(d.id)) {
+      const done = (ok, error) => this.port === port && port.postMessage(ok
+        ? { v: 1, t: "switch-server-result", id: d.id, ok: true }
+        : { v: 1, t: "switch-server-result", id: d.id, ok: false, error });
+      if (this !== current) return done(false, "not-active");
+      switchServerFromFrame(d.ownerId, d.target).then(
+        () => done(true),
+        e => done(false, (e && e.code) || (e && e.message) || "failed")
+      );
+      return;
+    }
     if (d && d.v === 1 && d.t === "download" && Number.isInteger(d.id)) {
       const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "download-result", id: d.id, ok: true } : { v: 1, t: "download-result", id: d.id, ok: false, error });
       if (this !== current) return done(false, "not-active");
@@ -1286,15 +1675,55 @@ class Board {
       return;
     }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
-    const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
+    const reply = r => {
+      if (this.port !== port || this.closed) return;
+      if (r && r.status === 200 && typeof r.body === "string") {
+        if (!this.all && d.method === "GET" && d.path === "/api/p/" + this.project + "/state") {
+          try {
+            const st = JSON.parse(r.body);
+            const tier = st && st.viewer && st.viewer.leased ? "board_lease" : "guest";
+            if (this.accessTier !== tier) {
+              this.accessTier = tier;
+              if (accepted[this.key]) { accepted[this.key].accessTier = tier; dbPut("kv", "acceptedBoards", accepted).catch(() => {}); }
+              syncDirectory().catch(() => {});
+            }
+          } catch {}
+        } else if (this.all && d.method === "GET" && (d.path === "/api/projects?counts=1" || d.path === "/api/projects")) {
+          try {
+            const j = JSON.parse(r.body);
+            if (j && Array.isArray(j.projects)) {
+              const names = j.projects.map(p => p && typeof p.name === "string" ? p.name : "").filter(Boolean);
+              const prev = discoveredProjects.get(this.ownerID) || [];
+              if (names.join("\0") !== prev.join("\0")) {
+                discoveredProjects.set(this.ownerID, names);
+                syncDirectory().catch(() => {});
+              }
+            }
+          } catch {}
+        }
+      }
+      port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
+    };
     const okPath = this.all ? allowedAll(d.method, d.path) : allowed(this.project, d.method, d.path);
     if (!okPath || (d.body !== undefined && typeof d.body !== "string"))
       return reply({ status: 403, type: "application/json", body: '{"error":"not-allowed"}' });
     if (!ch || ch.over || ch.state !== "ready") return port.postMessage({ v: 1, t: "gone", id: d.id, code: (ch && ch.code) || "reconnecting" });
-    ch.request(d.method, d.path, d.body).then(reply, e => port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
+    channelPool.touch(this.key);
+    ch.request(d.method, d.path, d.body).then(reply, e => this.port === port && !this.closed && port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
   gone(code, rv) {
+    channelPool.remove(this.key);
     this.boots = 0; this.code = code; this.rv = rv && code !== "network";
+    if (code === "idle") {
+      this.ch = null;
+      this.frameDrop();
+      this.html = null;
+      this.status.textContent = "";
+      this.box.replaceChildren();
+      renderBoards();
+      notifyPlane();
+      return;
+    }
     if (code === "removed" || code === "device-removed" || code === "upgraded") return this.forget();
     if (this.closed) return this.frameDrop();
     if (code === "owner-refused" && Date.now() - lastRefusedInvites > 15000) {
@@ -1306,6 +1735,7 @@ class Board {
     else if (!again || queue.busy !== this) this.say();
     if (again && !queue.has(this)) queue.add(this);
     renderBoards();
+    notifyPlane();
   }
   retrying(ms) {
     const s = Math.round(ms / 1000), full = this.code === "too-many-calls";
@@ -1329,29 +1759,34 @@ class Board {
     delete accepted[this.key];
     try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
     this.close();
+    await syncDirectory();
   }
   close() {
-    this.closed = true; queue.drop(this);
+    this.closed = true; queue.drop(this); channelPool.remove(this.key);
     if (this.ch) this.ch.end("closed");
     this.frameDrop(); this.el.remove(); boards.delete(this.key); saveOpen();
-    if (current === this) show([...boards.values()][0] || null); else renderBoards();
+    if (current === this) show([...boards.values()][0] || null); else { renderBoards(); notifyPlane(); }
   }
   get word() {
     const ch = this.ch, up = ch && !ch.over;
     if (this.html) return up && ch.state === "ready" ? ["on", "open"] : ["", "reconnecting"];
     if (up) return ch.state ? ["you", this.pin && this.pin.matched ? "waiting on " + this.owner : "compare the code"] : ["", "connecting"];
+    if (this.hibernated) return ["", "idle"];
     if (queue.has(this)) return ["", "waiting"];
     return this.code ? ["bad", this.code === "owner-key" || this.code === "key-changed" ? "stop" : "not connected"] : ["", ""];
   }
 }
 function show(b) {
+  if (ownerPending && ownerPending.board !== b) ownerCancel(ownerPending.board, ownerPending.id);
   if (artState && artState.board !== b) closeArtifact();
   current = b;
+  if (b) { b.hibernated = false; channelPool.touch(b.key); }
   for (const x of boards.values()) x.el.hidden = x !== b;
   if (b) $("#title").textContent = `${b.project} · ${b.owner}`; else $("#title").innerHTML = BRAND_HTML;
   $("#empty").hidden = !!b || !session;
   root.classList.toggle("board-open", !!b); root.classList.toggle("band", !!(b && b.band));
   renderBoards();
+  if (b) b.notifyPlane();
 }
 function openBoard(invite, look = true) {
   const b = boards.get(invite.owner_id + "/" + invite.project_id) || new Board(invite);
@@ -1370,8 +1805,10 @@ addEventListener("message", e => {
 });
 function checkBoards() {
   if (!session) return;
+  sweepIdleChannels();
   if (!wsReady) signal().catch(() => {});
   for (const b of boards.values()) {
+    if (b.hibernated) continue;
     const ch = b.ch;
     if (ch && !ch.over && ch.pc && (["failed", "closed"].includes(ch.pc.connectionState) || (ch.dcOpen && ch.dc.readyState !== "open"))) ch.lost();
     else if ((!ch || ch.over) && AGAIN.has(b.code) && !queue.has(b)) b.reconnect();
@@ -1440,7 +1877,7 @@ async function showInvites() {
   const acceptedNow = (j.received || []).filter(i => i.state === "accepted");
   let changed = false;
   for (const k of Object.keys(accepted)) if (!accepted[k]?.all && !acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
-  if (changed) await dbPut("kv", "acceptedBoards", accepted);
+  if (changed) { await dbPut("kv", "acceptedBoards", accepted); await syncDirectory(); }
   await ensureCode();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
   const out = [];
@@ -1590,7 +2027,7 @@ function renderBoards() {
     const x = invites.find(i => i.invite.owner_id === o && i.invite.project_id === p);
     if (x) return;
     const b = boards.get(o + "/" + p);
-    if (b) { show(b); if (isPhone()) closePane(); return; }
+    if (b) { show(b); if (!b.ch || b.ch.over) b.reconnect(true); if (isPhone()) closePane(); return; }
     const a = accepted[o + "/" + p];
     if (a) {
       openBoard({ owner_id: a.ownerID, project_id: a.projectID, shared: true, twice: false,
@@ -1689,7 +2126,7 @@ async function signOut() {
 }
 function signedOut() {
   if (!session) { showWelcome(); return; }
-  queue.clear();
+  queue.clear(); channelPool.clear(); discoveredProjects.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
   boards.clear(); session = null; invites = []; current = null;
   qrPending = []; pendingEnroll = null; dbDel("kv", "qrInvites");
@@ -1722,6 +2159,8 @@ async function home() {
   $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
   await loadDevice();
   accepted = (await dbGet("kv", "acceptedBoards")) || {};
+  await loadDirectory();
+  await syncDirectory();
   await loadQrInvites();
   $("#device-id").textContent = shortID(device.id); $("#deviceLine").textContent = device.label;
   ownersCount();
@@ -1733,13 +2172,17 @@ async function home() {
   keptHint().then(() => renderCode()).catch(() => {});
   signal().catch(() => {});
   showInvites();
+  let restored = 0;
   for (const s of (await dbGet("kv", "open")) || []) {
     if (!Array.isArray(s) || s.length < 4) continue;
     const [o, p, on, pn, via, vf] = s;
     if (boards.has(o + "/" + p)) continue;
-    openBoard({ owner_id: o, project_id: p, shared: true, twice: false,
-      seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } }, false);
+    const inv = { owner_id: o, project_id: p, shared: true, twice: false,
+      seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } };
+    if (restored < POOL_MAX) { openBoard(inv, false); restored++; }
+    else { const b = new Board(inv); b.hibernated = true; }
   }
+  await syncDirectory();
   show(current || [...boards.values()][0] || null);
   if (!current) { $("#empty").hidden = false; $("#homeCode").replaceChildren(codeCard()); renderCode(); }
   maybeRouteFragment();
@@ -1957,7 +2400,10 @@ function allowedAll(method, path) {
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
   if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects")
     || is("api", "all", "state") || is("api", "all", "chat") || is("api", "all", "chat", "files", "*", "b64")
-    || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "chat", "*", "files", "*", "b64") || is("api", "p", "*", "changes", "*");
+    || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "chat", "*", "files", "*", "b64") || is("api", "p", "*", "changes", "*")
+    || is("api", "plane") || is("api", "plane", "drafts")
+    || is("api", "plane", "servers", "*", "all", "state") || is("api", "plane", "servers", "*", "all", "chat")
+    || is("api", "plane", "boards", "*", "state") || is("api", "plane", "boards", "*", "chat", "*");
   if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
     || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
     || is("api", "all", "owner", "enroll") || is("api", "all", "owner", "enroll", "challenge")
@@ -1965,8 +2411,11 @@ function allowedAll(method, path) {
     || is("api", "p", "*", "kickoff") || is("api", "p", "*", "land") || is("api", "p", "*", "merge")
     || is("api", "p", "*", "manager") || is("api", "p", "*", "lander") || is("api", "p", "*", "skip")
     || is("api", "p", "*", "pause") || is("api", "p", "*", "continue")
-    || is("api", "p", "*", "owner", "challenge") || is("api", "p", "*", "owner", "stepup");
-  return method === "DELETE" && is("api", "p", "*", "notes", "*");
+    || is("api", "p", "*", "owner", "challenge") || is("api", "p", "*", "owner", "stepup")
+    || is("api", "plane", "drafts", "*", "approve")
+    || is("api", "plane", "servers", "*", "all", "chat") || is("api", "plane", "boards", "*", "chat")
+    || is("api", "plane", "servers", "*", "all", "owner", "stepup") || is("api", "plane", "boards", "*", "owner", "stepup");
+  return method === "DELETE" && (is("api", "p", "*", "notes", "*") || is("api", "plane", "drafts", "*"));
 }
 
 async function start() {
@@ -2029,6 +2478,7 @@ async function start() {
     ? "Sign in on the leased device to add this passkey."
     : "A board invite is waiting. Pick a name to join.", false);
   setInterval(() => qrTick().catch(() => {}), 15000);
+  setInterval(() => sweepIdleChannels(), 30000);
   addEventListener("online", () => { qrTick().catch(() => {}); });
   if (session) home().catch(e => { session = null; showWelcome(); note(say(e.code || "network"), true); });
   else { $("#account").hidden = false; showWelcome(); }

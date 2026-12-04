@@ -127,6 +127,72 @@
     eq("an SDP fingerprint, read and uppercased", sdpFingerprint("v=0\r\na=fingerprint:SHA-256 " + GFP.slice(8).toLowerCase() + "\r\n"), GFP);
     eq("labels: 40 characters fit, 41 don't, no control characters", [validLabel("x".repeat(40)), validLabel("x".repeat(41)), validLabel("a\nb"), validLabel("")].join(), "true,false,false,false");
 
+    // Multi-host directory, redaction, N=3 LRU channel pool, 5m idle TTL & switchServer validation (2.6.0).
+    {
+      const srvA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", srvB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      const pidAll = "11111111111111111111111111111111", pidLease = "22222222222222222222222222222222", pidGuest = "33333333333333333333333333333333";
+      const secretOwnerKeyA = "SECRET_OWNER_KEY_A_BASE64_NEVER_LEAK";
+      const secretOwnerKeyB = "SECRET_OWNER_KEY_B_BASE64_NEVER_LEAK";
+      const acc = {
+        [srvA + "/" + pidAll]: { ownerID: srvA, projectID: pidAll, owner: "Lab Box", project: "All boards", all: true, accessTier: "all_lease" },
+        [srvB + "/" + pidLease]: { ownerID: srvB, projectID: pidLease, owner: "Alice", project: "shared-infra", all: false, accessTier: "board_lease" },
+        [srvB + "/" + pidGuest]: { ownerID: srvB, projectID: pidGuest, owner: "Alice", project: "demo", all: false, accessTier: "guest" },
+      };
+      const pins = [
+        { ownerID: srvA, ownerName: "Lab Box", key: secretOwnerKeyA },
+        { ownerID: srvB, ownerName: "Alice", key: secretOwnerKeyB },
+      ];
+      const disc = new Map([[srvA, ["gpu-cluster", "evals"]]]);
+      const dir = syncDirectoryFromState(null, { accepted: acc, pins, boardsMap: new Map(), discovered: disc, rendezvousUrl: "https://dash.bashboard.org", now: 1700000000000 });
+      eq("directory sync: 2 servers and 4 boards", [dir.servers.length, dir.boards.length].join(), "2,4");
+      eq("directory sync: server A has_all_lease", dir.servers.find(s => s.owner_id === srvA).has_all_lease, true);
+      eq("directory sync: server B has_all_lease false", dir.servers.find(s => s.owner_id === srvB).has_all_lease, false);
+
+      // Carry forward discovered all_lease boards when cold (empty discovered map).
+      const dirCold = syncDirectoryFromState(dir, { accepted: acc, pins, boardsMap: new Map(), discovered: new Map(), rendezvousUrl: "https://dash.bashboard.org", now: 1700000001000 });
+      eq("directory sync: carries forward all_lease boards while cold", dirCold.boards.filter(b => b.owner_id === srvA).length, 2);
+
+      // Redaction: owner_key, rendezvous_url, all_project_id must NEVER appear in DASH_LOADER.plane() snapshot.
+      const pool = new ChannelPool(3, 300000);
+      pool.admit(srvA + "/" + pidAll, srvA + "/" + pidAll, 1000);
+      const snap = redactPlaneDirectory(dir, { boardsMap: new Map(), pool, activeBoard: null });
+      const snapStr = JSON.stringify(snap);
+      eq("plane redaction: no owner_key leaked", snapStr.includes(secretOwnerKeyA) || snapStr.includes(secretOwnerKeyB) || snapStr.includes("owner_key"), false);
+      eq("plane redaction: no rendezvous_url or all_project_id leaked", snapStr.includes("rendezvous_url") || snapStr.includes("all_project_id"), false);
+      eq("plane redaction: server B tier is mixed (board_lease + guest)", snap.servers.find(s => s.owner_id === srvB).access_tier, "mixed");
+
+      // N=3 LRU channel pool eviction and 5m idle TTL.
+      const p = new ChannelPool(3, 300000);
+      eq("pool admit k1..k3 no eviction", [p.admit("k1", "k1", 100).length, p.admit("k2", "k2", 200).length, p.admit("k3", "k3", 300).length].join(), "0,0,0");
+      p.touch("k1", 400); // now LRU order is k2, k3, k1
+      eq("pool admit k4 evicts LRU k2", p.admit("k4", "k4", 500).join(), "k2");
+      eq("pool size capped at 3", p.size, 3);
+      eq("pool idle TTL <5m expires none", p.pruneIdle("k4", 300 + 299999).length, 0);
+      eq("pool idle TTL >=5m expires non-active k3,k1 but keeps active k4", p.pruneIdle("k4", 400 + 300000).sort().join(), "k1,k3");
+      eq("pool keeps active channel k4", p.has("k4") && p.size === 1, true);
+
+      // switchServer target validation.
+      eq("switchServer: valid all-boards root", validateSwitchTarget(dir, acc, new Map(), srvA, "/").ok, true);
+      eq("switchServer: valid all-boards /p/gpu-cluster", validateSwitchTarget(dir, acc, new Map(), srvA, "/p/gpu-cluster").path, "/p/gpu-cluster");
+      eq("switchServer: valid per-board by project name", validateSwitchTarget(dir, acc, new Map(), srvB, "shared-infra").projectID, pidLease);
+      eq("switchServer: valid guest by project_id", validateSwitchTarget(dir, acc, new Map(), srvB, pidGuest).projectID, pidGuest);
+      const badSwitches = [
+        ["unknown owner", validateSwitchTarget(dir, acc, new Map(), "cccccccccccccccccccccccccccccccc", "/")],
+        ["non-hex owner", validateSwitchTarget(dir, acc, new Map(), "not-hex", "/")],
+        ["root on non-all server", validateSwitchTarget(dir, acc, new Map(), srvB, "/")],
+        ["javascript scheme", validateSwitchTarget(dir, acc, new Map(), srvA, "javascript:alert(1)")],
+        ["https url", validateSwitchTarget(dir, acc, new Map(), srvA, "https://evil.example/p/x")],
+        ["path traversal", validateSwitchTarget(dir, acc, new Map(), srvA, "/p/../secret")],
+        ["query string", validateSwitchTarget(dir, acc, new Map(), srvA, "/p/gpu-cluster?x=1")],
+        ["unknown board on non-all server", validateSwitchTarget(dir, acc, new Map(), srvB, "nonexistent")],
+      ];
+      eq("switchServer: all invalid targets rejected", badSwitches.every(([, r]) => !r.ok), true);
+
+      // allowedAll vs allowed for /api/plane/...
+      eq("allowedAll allows /api/plane", allowedAll("GET", "/api/plane") && allowedAll("POST", "/api/plane/drafts/abc/approve") && allowedAll("DELETE", "/api/plane/drafts/abc"), true);
+      eq("allowed refuses /api/plane", allowed("demo", "GET", "/api/plane") || allowed("demo", "POST", "/api/plane/drafts/abc/approve"), false);
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);

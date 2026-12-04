@@ -12,8 +12,10 @@
 // writes the page into itself. README.md, "The board's frame", says why it is built so.
 (() => {
   if (parent === self) return;
-  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0, htmlNext = 0;
-  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map();
+  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0, htmlNext = 0, switchNext = 0;
+  let planeSnap = null;
+  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map(), switchWaiting = new Map();
+  const clonePlane = s => s ? JSON.parse(JSON.stringify(s)) : null;
   addEventListener("message", e => {
     const d = e.data;
     // One-shot sandboxed HTML preview: no MessagePort, no DASH_LOADER.
@@ -24,10 +26,25 @@
     }
     if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
     port = e.ports[0];
+    planeSnap = d.plane && typeof d.plane === "object" ? d.plane : null;
     port.onmessage = m => {
       const r = m.data;
       // the loader's word on the look and its rail, once the page said it draws its band
       if (r && r.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: r.look, rail: !!r.rail } }));
+      // multi-host directory snapshot update from the outer loader shell
+      if (r && r.t === "plane" && r.plane && typeof r.plane === "object") {
+        planeSnap = r.plane;
+        return dispatchEvent(new CustomEvent("dash-plane", { detail: clonePlane(planeSnap) }));
+      }
+      // result of a switchServer() request
+      if (r && r.t === "switch-server-result") {
+        const w = switchWaiting.get(r.id);
+        if (!w) return;
+        switchWaiting.delete(r.id);
+        if (r.ok) w.ok({ ok: true });
+        else w.no(Object.assign(new Error(r.error || "switch failed"), { code: r.error || "failed" }));
+        return;
+      }
       // a passkey enrollment QR was scanned: hand the one-time code to the board's dialog
       if (r && r.t === "enroll" && typeof r.code === "string") return dispatchEvent(new CustomEvent("dash-enroll", { detail: { code: r.code } }));
       // the owner ceremony's result: a credential, or why there isn't one
@@ -109,6 +126,13 @@
         const id = ++htmlNext;
         htmlWaiting.set(id, { ok, no });
         port.postMessage({ v: 1, t: "open-html", id, name, text });
+      }),
+      // Read-only sanitized multi-host directory snapshot & validated server/board switcher.
+      plane: () => clonePlane(planeSnap),
+      switchServer: (ownerId, pathOrProject) => new Promise((ok, no) => {
+        const id = ++switchNext;
+        switchWaiting.set(id, { ok, no });
+        port.postMessage({ v: 1, t: "switch-server", id, ownerId, target: pathOrProject });
       }),
     });
     document.open(); document.write(d.html); document.close();
