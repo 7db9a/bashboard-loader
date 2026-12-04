@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.4.0";
+const VERSION = "2.5.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -1275,6 +1275,16 @@ class Board {
       openPdfArtifact(this, safeDownloadName(d.name), bytes).then(() => done(true), e => done(false, (e && e.message) || "pdf-failed"));
       return;
     }
+    if (d && d.v === 1 && d.t === "open-html" && Number.isInteger(d.id)) {
+      const done = (ok, error) => port.postMessage(ok ? { v: 1, t: "open-html-result", id: d.id, ok: true } : { v: 1, t: "open-html-result", id: d.id, ok: false, error });
+      if (this !== current) return done(false, "not-active");
+      if (typeof d.text !== "string") return done(false, "bad-html");
+      const bytes = new TextEncoder().encode(d.text);
+      if (bytes.byteLength < 1) return done(false, "bad-html");
+      if (bytes.byteLength > MAX_DOWNLOAD) return done(false, "too-large");
+      openHtmlArtifact(this, safeDownloadName(d.name), d.text, bytes).then(() => done(true), e => done(false, (e && e.message) || "html-failed"));
+      return;
+    }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
     const reply = r => port.postMessage({ v: 1, t: "res", id: d.id, status: r.status, type: r.type, body: r.body });
     const okPath = this.all ? allowedAll(d.method, d.path) : allowed(this.project, d.method, d.path);
@@ -1331,6 +1341,7 @@ class Board {
   }
 }
 function show(b) {
+  if (artState && artState.board !== b) closeArtifact();
   current = b;
   for (const x of boards.values()) x.el.hidden = x !== b;
   if (b) $("#title").textContent = `${b.project} · ${b.owner}`; else $("#title").innerHTML = BRAND_HTML;
@@ -1346,6 +1357,11 @@ function openBoard(invite, look = true) {
 }
 const saveOpen = () => session && dbPut("kv", "open", [...boards.values()].map(b => [b.ownerID, b.projectID, b.owner, b.project, b.via, b.vouchFrom]));
 addEventListener("message", e => {
+  if (artState && artState.frame && e.source === artState.frame.contentWindow && e.data && e.data.t === "boot" && !artState.sent) {
+    artState.sent = true;
+    artState.frame.contentWindow.postMessage({ v: 1, t: "preview", html: injectHtmlCsp(artState.text) }, "*");
+    return;
+  }
   for (const b of boards.values()) if (b.iframe && e.source === b.iframe.contentWindow && e.data && e.data.t === "boot") return b.booted(e);
 });
 function checkBoards() {
@@ -1804,6 +1820,23 @@ function swArtifact(msg) {
     try { ctl.postMessage(msg, [mc.port2]); } catch { clearTimeout(t); ok(false); }
   });
 }
+const HTML_PREVIEW_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+const HTML_PREVIEW_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+function injectHtmlCsp(raw) {
+  const text = String(raw || "").replace(/^\uFEFF/, "");
+  const headMatch = /^(?:[\s]|<!--[\s\S]*?-->)*(?:<!doctype\b[^>]*>(?:[\s]|<!--[\s\S]*?-->)*)?(?:<html\b[^>]*>(?:[\s]|<!--[\s\S]*?-->)*)?<head\b[^>]*>/i.exec(text);
+  if (headMatch) return text.slice(0, headMatch[0].length) + HTML_PREVIEW_META + text.slice(headMatch[0].length);
+  const docMatch = /^(?:[\s]|<!--[\s\S]*?-->)*<!doctype\b[^>]*>(?:(?:[\s]|<!--[\s\S]*?-->)*<html\b[^>]*>)?/i.exec(text);
+  if (docMatch) return text.slice(0, docMatch[0].length) + HTML_PREVIEW_META + text.slice(docMatch[0].length);
+  return HTML_PREVIEW_META + text;
+}
+function teardownArtifactFrames() {
+  const body = $("#artBody");
+  if (!body) return;
+  for (const ifr of body.querySelectorAll("iframe")) {
+    try { ifr.setAttribute("srcdoc", ""); ifr.src = "about:blank"; ifr.remove(); } catch {}
+  }
+}
 function closeArtifact() {
   artSeq++;
   const st = artState;
@@ -1812,8 +1845,12 @@ function closeArtifact() {
     if (st.token) swArtifact({ t: "del-artifact", token: st.token });
     if (st.blobUrl) URL.revokeObjectURL(st.blobUrl);
   }
+  teardownArtifactFrames();
   const body = $("#artBody");
   if (body) body.replaceChildren();
+  const badge = $("#artBadge"), toggle = $("#artToggle");
+  if (badge) badge.hidden = true;
+  if (toggle) toggle.hidden = true;
   const dlg = $("#artDialog");
   if (dlg && dlg.open) dlg.close();
 }
@@ -1834,10 +1871,49 @@ async function openPdfArtifact(board, name, bytes) {
     if (blobUrl) URL.revokeObjectURL(blobUrl);
     throw new Error(seq !== artSeq ? "cancelled" : "not-active");
   }
-  artState = { board, token: usedToken, blobUrl, name, bytes };
+  artState = { board, kind: "pdf", token: usedToken, blobUrl, name, bytes };
   const dlg = $("#artDialog");
   $("#artTitle").textContent = name;
+  $("#artBadge").hidden = true;
+  $("#artToggle").hidden = true;
   $("#artBody").replaceChildren(h("iframe", { className: "art-pdf", src, title: name }));
+  if (!dlg.open) dlg.showModal();
+}
+function renderHtmlArtifact() {
+  if (!artState || artState.kind !== "html") return;
+  teardownArtifactFrames();
+  artState.frame = null;
+  artState.sent = false;
+  const body = $("#artBody"), toggle = $("#artToggle");
+  if (artState.rendered) {
+    if (toggle) toggle.textContent = "View source";
+    const ifr = document.createElement("iframe");
+    ifr.className = "art-frame";
+    ifr.setAttribute("sandbox", "allow-scripts");
+    ifr.setAttribute("referrerpolicy", "no-referrer");
+    ifr.title = artState.name;
+    ifr.src = "frame.html";
+    artState.frame = ifr;
+    body.replaceChildren(ifr);
+  } else {
+    if (toggle) toggle.textContent = "Rendered";
+    const code = document.createElement("code");
+    code.textContent = artState.text;
+    const pre = document.createElement("pre");
+    pre.className = "art-code";
+    pre.append(code);
+    body.replaceChildren(pre);
+  }
+}
+async function openHtmlArtifact(board, name, text, bytes) {
+  closeArtifact();
+  if (board !== current || board.closed) throw new Error("not-active");
+  artState = { board, kind: "html", token: null, blobUrl: null, name, bytes, text, rendered: true, frame: null, sent: false };
+  const dlg = $("#artDialog");
+  $("#artTitle").textContent = name;
+  $("#artBadge").hidden = false;
+  $("#artToggle").hidden = false;
+  renderHtmlArtifact();
   if (!dlg.open) dlg.showModal();
 }
 function safeDownloadName(raw) {
@@ -1907,6 +1983,7 @@ async function start() {
   $("#showCode").onclick = () => { const d = $("#codeDialog"); if (d && d.showModal) d.showModal(); else setPane(true); };
   $("#codeClose").onclick = () => $("#codeDialog").close();
   $("#artClose").onclick = closeArtifact;
+  $("#artToggle").onclick = () => { if (artState && artState.kind === "html") { artState.rendered = !artState.rendered; renderHtmlArtifact(); } };
   $("#artDl").onclick = () => { if (artState) triggerDownload(artState.name, artState.bytes); };
   $("#artDialog").addEventListener("close", closeArtifact);
   $("#artDialog").addEventListener("click", e => { if (e.target === $("#artDialog")) closeArtifact(); });

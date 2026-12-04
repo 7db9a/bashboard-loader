@@ -252,14 +252,18 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 #artDialog { max-width: min(92vw, 960px); width: min(92vw, 960px); height: min(88vh, 860px); padding: 0; overflow: hidden; }
 #artDialog[open] { display: flex; flex-direction: column; }
 #artDialog .dialogbar { padding: 10px 12px 10px 20px; border-bottom: 1px solid var(--line); gap: 10px; flex: none; }
-#artTitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.art-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+#artTitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.art-badge { flex: none; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
 .art-actions { display: flex; align-items: center; gap: 6px; flex: none; }
-#artBody { flex: 1; min-height: 0; background: var(--panel); }
+#artBody { flex: 1; min-height: 0; background: var(--panel); overflow: auto; }
 .art-pdf { width: 100%; height: 100%; border: 0; display: block; }
+.art-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+.art-code { margin: 0; padding: 14px 16px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.45; color: var(--ink); }
 @media (max-width: 799px) {
   .bacts button, .acts .pill { min-height: 44px; }
   .invite { margin-top: 12px; }
   #homeCode { margin-top: 14px; }
   #artDialog { max-width: 100vw; width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
-  #artDl, #artClose { min-height: 44px; }
+  #artToggle, #artDl, #artClose { min-height: 44px; }
 }

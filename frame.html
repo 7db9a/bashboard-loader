@@ -12,10 +12,16 @@
 // writes the page into itself. README.md, "The board's frame", says why it is built so.
 (() => {
   if (parent === self) return;
-  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0;
-  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map();
+  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0, htmlNext = 0;
+  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map();
   addEventListener("message", e => {
     const d = e.data;
+    // One-shot sandboxed HTML preview fallback (when SW is unavailable): no MessagePort, no DASH_LOADER.
+    if (!port && e.source === parent && d && d.v === 1 && d.t === "preview" && typeof d.html === "string") {
+      port = true;
+      document.open(); document.write(d.html); document.close();
+      return;
+    }
     if (port || e.source !== parent || !d || d.v !== 1 || d.t !== "page" || !e.ports[0]) return;
     port = e.ports[0];
     port.onmessage = m => {
@@ -51,6 +57,15 @@
         else w.no(new Error(r.error || "pdf failed"));
         return;
       }
+      // the top-level sandboxed HTML preview's result: ok or error
+      if (r && r.t === "open-html-result") {
+        const w = htmlWaiting.get(r.id);
+        if (!w) return;
+        htmlWaiting.delete(r.id);
+        if (r.ok) w.ok();
+        else w.no(new Error(r.error || "html failed"));
+        return;
+      }
       const w = r && waiting.get(r.id);
       if (!w) return;
       waiting.delete(r.id);
@@ -84,6 +99,16 @@
         const id = ++pdfNext;
         pdfWaiting.set(id, { ok, no });
         port.postMessage({ v: 1, t: "view-pdf", id, name, bytes });
+      }),
+      openHtml: (name, bytesOrText) => new Promise((ok, no) => {
+        let text = "";
+        if (typeof bytesOrText === "string") text = bytesOrText;
+        else if (bytesOrText instanceof Uint8Array || bytesOrText instanceof ArrayBuffer) {
+          try { text = new TextDecoder("utf-8").decode(bytesOrText); } catch { return no(new Error("bad-html")); }
+        } else return no(new Error("bad-html"));
+        const id = ++htmlNext;
+        htmlWaiting.set(id, { ok, no });
+        port.postMessage({ v: 1, t: "open-html", id, name, text });
       }),
     });
     document.open(); document.write(d.html); document.close();

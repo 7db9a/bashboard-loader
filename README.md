@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.4.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.5.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -149,11 +149,11 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `d57e066b79463f1c4c67f89ed015e9ca06140a4097c1a232e539d9aff9e6e3a4` |
-| `loader.js` | `e9c360a054f832bb7c4776b85fc51bd98ba452edc0d1b528f492dfd5df05703f` |
-| `loader.css` | `03727d2bbbf3d915bc97aaf14949024ed456f81cd2405cbf8ea4dde8967a4b68` |
-| `frame.html` | `19ae0c72363d4ac5309ccc9bd1903c71fe071de2620a4d5566b4395e533d9d8d` |
-| `sw.js` | `8063dadaf9a029448be43ed3d20aaf938b9bd7b3c06f0705cf9b06eb207da467` |
+| `index.html` | `e8d394ed3f535d1470f58f92408455bc9e383ee6f0d4dd07eee395873069bfda` |
+| `loader.js` | `15c0d9549c98050157871f244acc1b53d94dbdc24fb09bd5d4a0b0ae5868aed7` |
+| `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
+| `frame.html` | `1da773b2aac4fe1883984b637255f44a397df91f87364f4cc7d79db1807acc85` |
+| `sw.js` | `0f081c2568fcb915cb0c422e9f515a6bdbdd538e54587dfda76e716792b63e1f` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
@@ -208,7 +208,8 @@ DASH_LOADER = { v: 1, ownerName: "ann", project: "demo", user: "bo",
                 request(method, path, body),    // → Promise of {status, type, body}
                 band(),                         // since 1.2.0: "I draw the top band"
                 download(name, bytes),          // since 2.4.0: top-level attachment download
-                viewPdf(name, bytes) }          // since 2.4.0: top-level PDF viewer
+                viewPdf(name, bytes),           // since 2.4.0: top-level PDF viewer
+                openHtml(name, bytesOrText) }   // since 2.5.0: top-level sandboxed HTML preview
 ```
 
 `download(name, bytes)` (since 2.4.0) lets the active open board save a fetched chat
@@ -224,6 +225,17 @@ loads `./artifact/<token>` (served by `sw.js` with `Content-Type: application/pd
 `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, never cached or forwarded to
 the network; falling back to a `blob:` URL if the service worker isn't controlling yet),
 and revokes the token as soon as the dialog or board closes.
+
+`openHtml(name, bytesOrText)` (since 2.5.0) previews an HTML attachment (UTF-8, up to 5 MiB)
+in the same top-level `<dialog>` with a `Sandboxed · offline` badge, a `View source` /
+`Rendered` toggle, and a Download button. The preview renders inside `<iframe
+sandbox="allow-scripts" referrerpolicy="no-referrer" src="frame.html">` via a one-shot
+`{v: 1, t: "preview", html}` message (no `MessagePort`, no `DASH_LOADER`) with a strict
+zero-network CSP `<meta>` prepended (`default-src 'none'; script-src 'unsafe-inline';
+style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:;
+connect-src 'none'; form-action 'none'; base-uri 'none'`), so `index.html` keeps its strict
+`script-src 'self'` policy and the preview works identically with or without a service
+worker. Closing the dialog or switching boards tears down the iframe synchronously.
 
 `owner` (since 2.1.0) is the owner lease's step-up ceremony. The board's frame has an opaque
 origin and cannot run WebAuthn, so it asks the loader, at the loader's own origin, to run
@@ -252,9 +264,9 @@ Between `frame.html` and the loader, over the port, every message carries `v: 1`
 | From | Message |
 | --- | --- |
 | frame → loader (window) | `{t: "boot"}`, once |
-| loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port |
-| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}`; since 2.4.0 `{v: 1, t: "download", id, name, bytes}` and `{v: 1, t: "view-pdf", id, name, bytes}` |
-| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}`; since 2.4.0 `{v: 1, t: "download-result", id, ok, error?}` and `{v: 1, t: "view-pdf-result", id, ok, error?}` |
+| loader → frame (window) | `{v: 1, t: "page", owner, project, user, html}` with the port; since 2.5.0 also `{v: 1, t: "preview", html}` (one-shot HTML preview fallback, no port) |
+| frame → loader (port) | `{v: 1, t: "req", id, method, path, body?}`; since 1.2.0 also `{v: 1, t: "band"}`; since 2.1.0 `{v: 1, t: "owner", id, kind: "get"\|"create", options}`; since 2.4.0 `{v: 1, t: "download", id, name, bytes}` and `{v: 1, t: "view-pdf", id, name, bytes}`; since 2.5.0 `{v: 1, t: "open-html", id, name, text}` |
+| loader → frame (port) | `{v: 1, t: "res", id, status, type, body}`, or `{v: 1, t: "gone", id, code}`; since 1.2.0, after `band`, `{v: 1, t: "ui", look, rail}`; since 2.1.0 `{v: 1, t: "owner-result", id, ok, credential}` or `{v: 1, t: "owner-result", id, ok: false, error, message}`; since 2.4.0 `{v: 1, t: "download-result", id, ok, error?}` and `{v: 1, t: "view-pdf-result", id, ok, error?}`; since 2.5.0 `{v: 1, t: "open-html-result", id, ok, error?}` |
 
 The owner messages travel over that board's own private `MessagePort` (the one `request`
 uses), and the loader accepts them only for the active open board whose channel is ready,
