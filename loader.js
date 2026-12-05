@@ -2,7 +2,7 @@
 // sends, and an owner's board arrives sealed with the code's secret. There are no
 // usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.6.0";
+const VERSION = "2.6.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -785,6 +785,14 @@ async function switchServerFromFrame(ownerId, target) {
 // (top of this file); nothing here is written to a URL or a log.
 const QR_TTL_MS = 10 * 60 * 1000;
 let qrPending = [], pendingEnroll = null;
+function clearPendingEnroll(pe) {
+  if (pe && pendingEnroll !== pe) return;
+  const cur = pendingEnroll;
+  if (!cur) return;
+  pendingEnroll = null;
+  if (cur.hintTimer) clearTimeout(cur.hintTimer);
+  if (cur.expireTimer) clearTimeout(cur.expireTimer);
+}
 
 async function loadQrInvites() {
   qrPending = ((await dbGet("kv", "qrInvites")) || []).filter(p => p && p.inviteID &&
@@ -825,9 +833,8 @@ async function handleGuestQR(f) {
   const key = ownerID + "/" + f.projectID;
   const a = accepted[key];
   if (a) {
-    const b = boards.get(key) || new Board({ owner_id: ownerID, project_id: f.projectID, shared: true, twice: false,
-      seal: { owner_id: ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } });
-    show(b); if (!b.ch || b.ch.over) b.reconnect(true);
+    openBoard({ owner_id: ownerID, project_id: f.projectID, shared: true, twice: false, all: !!a.all,
+      seal: { owner_id: ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } }, true);
     note(`You are already a guest of ${a.project}.`, false);
     return;
   }
@@ -968,17 +975,21 @@ async function handleEnroll(f) {
   if (session.id !== f.accountID) { note("This passkey link is for another device. Open it on the leased device.", true); return; }
   const key = f.ownerID + "/" + f.projectID, a = accepted[key];
   if (!a) { note("This browser isn't a guest of that board, so it can't add the passkey.", true); return; }
-  const b = boards.get(key) || openBoard({ owner_id: f.ownerID, project_id: f.projectID, shared: true, twice: false,
+  clearPendingEnroll();
+  const b = openBoard({ owner_id: f.ownerID, project_id: f.projectID, shared: true, twice: false, all: !!a.all,
     seal: { owner_id: f.ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } }, true);
-  pendingEnroll = { key, code: f.code };
-  b.sendEnroll();
+  const pe = pendingEnroll = { key, code: f.code, hintTimer: 0, expireTimer: 0 };
+  if (b.sendEnroll()) return;
   note("Opening the board to add your passkey…", false);
-  setTimeout(() => {
-    if (pendingEnroll && pendingEnroll.key === key) {
-      pendingEnroll = null;
+  pe.hintTimer = setTimeout(() => {
+    if (pendingEnroll === pe) note(`Still opening the board… Or add a passkey under Owner setup; the code is ${f.code}.`, false);
+  }, 8000);
+  pe.expireTimer = setTimeout(() => {
+    if (pendingEnroll === pe) {
+      clearPendingEnroll(pe);
       note(`Add a passkey under Owner setup; the code is ${f.code}.`, false);
     }
-  }, 8000);
+  }, 30000);
 }
 
 // ---------------------------------------------------------------- the rendezvous
@@ -1636,10 +1647,12 @@ class Board {
   }
   tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
   sendEnroll() {
-    if (!this.port || !this.band || !pendingEnroll || pendingEnroll.key !== this.key) return;
+    if (current !== this || !this.port || !this.band || !pendingEnroll || pendingEnroll.key !== this.key) return false;
     const code = pendingEnroll.code;
-    pendingEnroll = null;
+    clearPendingEnroll(pendingEnroll);
+    note("");
     this.port.postMessage({ v: 1, t: "enroll", code });
+    return true;
   }
   fromPage(d, port) {
     if (this.port !== port || this.closed) return;
@@ -1792,6 +1805,7 @@ class Board {
 function show(b) {
   if (ownerPending && ownerPending.board !== b) ownerCancel(ownerPending.board, ownerPending.id);
   if (artState && artState.board !== b) closeArtifact();
+  if (pendingEnroll && (!b || pendingEnroll.key !== b.key)) clearPendingEnroll();
   current = b;
   if (b && ((b.ch && !b.ch.over) || channelPool.has(b.key))) channelPool.touch(b.key);
   for (const x of boards.values()) x.el.hidden = x !== b;
@@ -2142,7 +2156,7 @@ function signedOut() {
   queue.clear(); channelPool.clear(); discoveredProjects.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
   boards.clear(); session = null; invites = []; current = null;
-  qrPending = []; pendingEnroll = null; dbDel("kv", "qrInvites");
+  qrPending = []; clearPendingEnroll(); dbDel("kv", "qrInvites");
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
   if (s) s.close();
   dbDel("kv", "session");
@@ -2190,7 +2204,7 @@ async function home() {
     if (!Array.isArray(s) || s.length < 4) continue;
     const [o, p, on, pn, via, vf] = s;
     if (boards.has(o + "/" + p)) continue;
-    const inv = { owner_id: o, project_id: p, shared: true, twice: false,
+    const inv = { owner_id: o, project_id: p, shared: true, twice: false, all: !!(accepted[o + "/" + p] && accepted[o + "/" + p].all),
       seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } };
     if (restored < POOL_MAX) { openBoard(inv, false); restored++; }
     else { const b = new Board(inv); b.hibernated = true; }

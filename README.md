@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.6.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 2.6.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -149,11 +149,11 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `0ea5e7e98023e192a7bbdb5106b327086cc5754685a30db2527581000fa36c6b` |
-| `loader.js` | `37fda1c848c382b3a43c9497d7d985b2e700377a48031e1bd702a1d862b01a7d` |
+| `index.html` | `ffdbb2374e710a4c8549e158b0bfb4c6e3b0eea5341d23515ea5c3a4596c20d8` |
+| `loader.js` | `e87e84f20af3375c6ae5282eb235f54b74194e787a8e52dd14660c01ae4059bf` |
 | `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
 | `frame.html` | `f77aba79bf3a6c0168c9622a4abc83d186d9befcb7986714e8802f864fb689ed` |
-| `sw.js` | `28913f7f1451130747c9e81cd4a422620caac9861fa6206536cfbb3d401a8e8a` |
+| `sw.js` | `0781094bb876fa6d0c0c38bb7a3d8b91762e33e98ef9bd28fa439451b62be214` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
