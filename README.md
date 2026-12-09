@@ -7,7 +7,7 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
-Version 2.6.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.0.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It is small on purpose, so that you can read all of it:
 
 | File | What it is |
@@ -17,7 +17,9 @@ other site. It is small on purpose, so that you can read all of it:
 | `frame.html` | The frame a board runs in (about 45 lines) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
-| `test/` | A self-test page: the v3 worked examples of the protocol, run against `loader.js` |
+| `test/` | A self-test page: the v3 and Unified FSR-v4 Mode 1 protocol KATs and ratchet tests, run against `loader.js` |
+
+**Post-quantum v4 transport (Loader 3.0.0):** In-person QR invites (`0x11`), copied links (`0x12`), in-person QR re-seeds (`0x13`), and 32-byte add-device vouch QRs (`0x14`) establish a 256-bit post-quantum PSK root (`CK_e`) stored in IndexedDB (`psks` store, coordinated across tabs with `navigator.locks`, transactional Compare-And-Swap, and `BroadcastChannel`). On `"bashboard-v4"` DataChannels, every post-hello frame (`bind`, `pending`, `ready`, `all`, `req`, `res`, `cont`, `add-device`, and Layer A/B ratchet control frames) uses binary AES-256-GCM framing with directional 96-bit counter nonces, RAM-only traffic rekeying, two-phase `CK_e` checkpoints, ephemeral per-call DTLS certificates, and fail-closed `pq_mode` downgrade pinning.
 
 ## What you see
 
@@ -149,15 +151,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `ffdbb2374e710a4c8549e158b0bfb4c6e3b0eea5341d23515ea5c3a4596c20d8` |
-| `loader.js` | `e87e84f20af3375c6ae5282eb235f54b74194e787a8e52dd14660c01ae4059bf` |
+| `index.html` | `496fd2956bddcf42de99e6eccd291940e9f38cb503381ac601d35c9877bee09e` |
+| `loader.js` | `ae10df380d834c5784874c3af606c0d46880a854da6ca1476cbb123d02f77ff3` |
 | `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
 | `frame.html` | `f77aba79bf3a6c0168c9622a4abc83d186d9befcb7986714e8802f864fb689ed` |
-| `sw.js` | `0781094bb876fa6d0c0c38bb7a3d8b91762e33e98ef9bd28fa439451b62be214` |
+| `sw.js` | `d17dc9ae028a9d23abf95e47c73c5948a6443547aa9acaab48108e3ab86d73d6` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `e9a06a4dfa5e4407bc1e6a23f617be6ec4e96af4aa130dfabcd041d37a93bf14` |
+| `test/test.js` | `5e3db65e7055342fc60e892cc7e0dfc4cd4cb4d326d982c0f59f76fb745d5329` |
 <!-- /hashes -->
 
 ## The board's frame

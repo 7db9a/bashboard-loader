@@ -33,6 +33,8 @@
   <section class="group" id="yours"><h5>Your boards</h5><ul id="blist"></ul>
     <h5 id="invites-h" hidden>Invites</h5><ul id="invites"></ul></section>
   <section class="group" id="thisboard" hidden><h5>This board</h5>
+    <p class="hint" id="pq-status-line" hidden></p>
+    <p class="hint" id="pq-upgrade-prompt" hidden>Upgrade to post-quantum security — scan a fresh in-person QR.</p>
     <button type="button" class="prow" id="closeIt"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg><span class="t">Close it</span><span class="v">here only</span></button>
     <button type="button" class="prow" id="leaveIt"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-leave"/></svg><span class="t">Leave it</span><span class="v">for good</span></button></section>
   <section class="group"><h5>This device</h5>
@@ -42,11 +44,14 @@
     <p id="keep" class="hint"></p>
     <label>Name it <input id="label" maxlength="40"></label> <span id="label-error" class="error"></span>
     <h3>Is this a new device?</h3>
-    <p>If an owner's machine already knows another of your devices, it won't take this one until that device vouches for it. Copy this code to that device, under This browser → Add a device:</p>
+    <p>If an owner's machine already knows another of your devices, scan this post-quantum vouch QR (or copy the payload) on your known device under This browser → Add a device:</p>
+    <div class="qr" id="my-vouch-qr"></div>
+    <textarea id="my-vouch" readonly rows="3"></textarea> <button id="copy-vouch" class="pill">Copy PQ vouch</button>
+    <p class="hint small">Legacy classical-tier BB1 code (re-seed in person for full post-quantum security):</p>
     <textarea id="my-code" readonly rows="4"></textarea> <button id="copy" class="pill">Copy</button>
     <p class="hint" id="keep-code" hidden>If this browser forgets this device, the vouch for this code is lost with it.</p>
     <h3>Add a device</h3>
-    <p>Paste the code your new device shows. It is added over an open board's connection.</p>
+    <p>Paste the new device's post-quantum vouch payload (or legacy BB1 code). It is added over an open board's connection.</p>
     <textarea id="add-code" rows="4" spellcheck="false"></textarea> <button id="add" class="pill">Add a device</button>
     <p id="add-result" role="status"></p>
   </div></details>
@@ -80,5 +85,5 @@
 <dialog id="codeDialog"><div class="dialogbar"><h2>Your invite code</h2><button type="button" id="codeClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="codeDialogCard"></div></dialog>
 <dialog id="ownerDialog"><div class="dialogbar"><h2 id="ownerTitle">Confirm it's you</h2><button type="button" id="ownerClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div><div class="more" id="ownerBody"></div><div class="owner-actions"><button type="button" id="ownerCancel">Cancel</button><button type="button" class="pill primary" id="ownerGo">Use passkey</button></div></dialog>
 <dialog id="artDialog"><div class="dialogbar"><div class="art-title-wrap"><h2 id="artTitle">Document</h2><span id="artBadge" class="art-badge" hidden>Sandboxed · offline</span></div><div class="art-actions"><button type="button" class="pill" id="artToggle" hidden>View source</button><button type="button" class="pill" id="artDl">Download</button><button type="button" id="artClose" class="round flat" aria-label="Close" title="Close"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"/></svg></button></div></div><div id="artBody"></div></dialog>
-<script src="loader.js" integrity="sha256-6H6E8grzN1xq5SgusjX1S3QZTnh6jlLdFGYMAa5AWb8="></script>
+<script src="loader.js" integrity="sha256-rhDfOA2DTFeEh0w69gbA1GiAqFTabKFHbLsSPQL3f/M="></script>
 </body></html>

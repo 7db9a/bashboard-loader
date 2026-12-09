@@ -1,8 +1,9 @@
-// The Bashboard loader, version 3: a guest's key is her account, an invite is a code she
-// sends, and an owner's board arrives sealed with the code's secret. There are no
-// usernames and no passwords. README.md says what it trusts and how to audit it.
+// The Bashboard loader, version 3 (Unified FSR-v4 Mode 1): a guest's key is her account,
+// an invite carries a 256-bit post-quantum PSK secret S, and post-hello DataChannel frames
+// are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
+// There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "2.6.1";
+const VERSION = "3.0.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -59,8 +60,11 @@ const accountID = async (alg, key) => hex((await sha256(alg + "\n" + key)).slice
 const shortID = id => String(id || "").slice(0, 16);
 
 // ---------------------------------------------------------------- the URL fragment
-// Two kinds arrive after '#' and are wiped before the first await: a guest invite
-// (0x01 in person, 0x02 copied link; 65 bytes) and a passkey enrollment (0x03; 56 bytes).
+// Three kinds arrive after '#' and are wiped before the first await:
+//   - v3 guest invite (0x01 in person, 0x02 copied link; 65 bytes)
+//   - v4 post-quantum guest invite / re-seed (0x11 qr, 0x12 link, 0x13 reseed; 81 bytes, 32 B secret S)
+//   - v4 32-byte add-device vouch QR (0x14; 2 + 32 + keyLen + 1 + labelLen bytes)
+//   - passkey enrollment (0x03; 56 bytes)
 // The fragment is never sent to a server; parsing here only checks lengths and tags.
 const QR_CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 let fragmentInvite = null;
@@ -69,8 +73,16 @@ function parseFragmentInvite(hash) {
   if (!s) return null;
   const raw = unb64u(s);
   if (raw.length === 65 && (raw[0] === 1 || raw[0] === 2)) {
-    return { type: raw[0] === 1 ? "qr" : "link", tag: raw[0], projectID: hex(raw.slice(1, 17)),
+    return { v: 3, type: raw[0] === 1 ? "qr" : "link", tag: raw[0], projectID: hex(raw.slice(1, 17)),
       secret: b64(raw.slice(17, 33)), ownerKey: b64(raw.slice(33, 65)) };
+  }
+  if (raw.length === 81 && (raw[0] === 0x11 || raw[0] === 0x12 || raw[0] === 0x13)) {
+    const type = raw[0] === 0x11 ? "qr" : raw[0] === 0x12 ? "link" : "reseed";
+    return { v: 4, type, tag: raw[0], projectID: hex(raw.slice(1, 17)),
+      secret: b64(raw.slice(17, 49)), ownerKey: b64(raw.slice(49, 81)) };
+  }
+  if (raw.length >= 2 + 32 + 32 + 1 && raw[0] === 0x14) {
+    return { v: 4, type: "vouch", tag: 0x14, raw: s };
   }
   if (raw.length === 56 && raw[0] === 3) {
     let v = 0n;
@@ -249,6 +261,377 @@ async function openInvite(secret, blob, guestID, ownerID, projectID) {
   } catch { return null; }
 }
 
+// ---------------------------------------------------------------- Unified FSR-v4 Mode 1 (WebCrypto, zero deps)
+// Matches link/proto/v4.go, link/proto/v4_qr.go, and link/proto/testdata/unified-fsr-v4-kat.json byte-for-byte.
+const V4_VERSION = 4, V4_WIRE_VERSION = 0x04, V4_FLAG_DATA = 0x00, V4_SECRET_BYTES = 32;
+const V4_HEADER_BYTES = 14, V4_TAG_BYTES = 16, V4_FRAME_OVERHEAD = 30, V4_MAX_CHANNEL_ID = 256;
+const V4_KEY_GEN_LIMIT = 1 << 23, V4_SEQ_LIMIT = 4294967296;
+const V4_DIR_O2G = 0x01, V4_DIR_G2O = 0x02;
+const V4_PQ_MODE_PSK = "psk", V4_PQ_SUITE_PSK_V1 = "psk-v1";
+const V4_REKEY_INTERVAL_MS = 15 * 60 * 1000, V4_REKEY_BYTES = 10 * 1024 * 1024, V4_REKEY_FRAMES = 10000;
+
+function zeroBytes(b) { if (b && typeof b.fill === "function") b.fill(0); }
+function ctEqual(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+  let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i]; return d === 0;
+}
+function be16(n) { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, n, false); return b; }
+function be24(n) { return new Uint8Array([(n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]); }
+function be32(n) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, false); return b; }
+function be64(n) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), false); return b; }
+function lp16(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > V4_MAX_CHANNEL_ID)
+    throw new Error("length-prefixed field length out of range");
+  return concat(be16(bytes.length), bytes);
+}
+async function hmacSha256(keyBytes, dataBytes) {
+  const k = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, dataBytes));
+}
+async function hkdfExtract(saltBytes, ikmBytes) { return hmacSha256(saltBytes, ikmBytes); }
+async function hkdfExpand32(prkBytes, infoBytes) { return hmacSha256(prkBytes, concat(infoBytes, Uint8Array.of(0x01))); }
+async function hkdfSha256(ikmBytes, saltBytes, infoBytes, len = 32) {
+  const k = await crypto.subtle.importKey("raw", ikmBytes, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: saltBytes, info: infoBytes }, k, len * 8));
+}
+function v4ValidateHello(v, pqMode, pqSuite, authMode) {
+  return v === V4_VERSION && pqMode === V4_PQ_MODE_PSK && pqSuite === V4_PQ_SUITE_PSK_V1 && (!authMode || authMode === "");
+}
+function v4ChannelID(ownerID, deviceID) {
+  if (!ownerID || !deviceID) throw new Error("owner_id and device_id must be non-empty");
+  const cid = ownerID + "\n" + deviceID;
+  const n = enc.encode(cid).length;
+  if (n < 1 || n > V4_MAX_CHANNEL_ID) throw new Error("channel_id length out of range");
+  return cid;
+}
+async function v4InviteID(secretBytes) {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.length !== V4_SECRET_BYTES) throw new Error("v4 secret must be 32 bytes");
+  return hex((await sha256(concat(enc.encode("bashboard-guest-qr-id-v4\n"), secretBytes))).slice(0, 16));
+}
+async function v4DeriveClaimKey(secretBytes) {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.length !== V4_SECRET_BYTES) throw new Error("v4 secret must be 32 bytes");
+  return hkdfSha256(secretBytes, enc.encode("bashboard-guest-qr-v4"), enc.encode("claim"), 32);
+}
+async function v4DeriveInviteSealKey(secretBytes) {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.length !== V4_SECRET_BYTES) throw new Error("v4 secret must be 32 bytes");
+  return hkdfSha256(secretBytes, enc.encode("bashboard-invite-seal-v4"), enc.encode("seal"), 32);
+}
+async function v4DeriveCK0(secretBytes, channelID) {
+  if (!(secretBytes instanceof Uint8Array) || secretBytes.length !== V4_SECRET_BYTES) throw new Error("v4 secret must be 32 bytes");
+  return hkdfSha256(secretBytes, enc.encode("bashboard-psk-root-v4"), lp16(enc.encode(channelID)), 32);
+}
+async function v4TranscriptHash(channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch) {
+  return sha256(concat(
+    enc.encode("bashboard-v4-transcript\n"),
+    lp16(enc.encode(channelID)), enc.encode("\n"),
+    enc.encode(projectID), enc.encode("\n"),
+    enc.encode(ownerFP), enc.encode("\n"),
+    enc.encode(guestFP), enc.encode("\n"),
+    enc.encode(ownerNonce), enc.encode("\n"),
+    enc.encode(guestNonce), enc.encode("\n"),
+    enc.encode(pqMode), enc.encode("\n"),
+    enc.encode(pqSuite), enc.encode("\n"),
+    be64(epoch),
+  ));
+}
+async function v4DeriveTrafficKey(tk, dirByte, keyGen) {
+  const prefix = dirByte === V4_DIR_O2G ? "bashboard-v4-o2g-key" : dirByte === V4_DIR_G2O ? "bashboard-v4-g2o-key" : null;
+  if (!prefix) throw new Error("invalid v4 direction byte");
+  return hkdfExpand32(tk, concat(enc.encode(prefix), be32(keyGen)));
+}
+async function v4DeriveChannelRoots(ck, transcriptHash) {
+  const prk = await hkdfExtract(transcriptHash, ck);
+  const tkO2G = await hkdfExpand32(prk, enc.encode("bashboard-v4-o2g-root"));
+  const tkG2O = await hkdfExpand32(prk, enc.encode("bashboard-v4-g2o-root"));
+  const kO2G = await v4DeriveTrafficKey(tkO2G, V4_DIR_O2G, 0);
+  const kG2O = await v4DeriveTrafficKey(tkG2O, V4_DIR_G2O, 0);
+  return { prk, tkO2G, tkG2O, kO2G, kG2O };
+}
+async function v4DeriveRekey(tk, dirByte, transcriptHash, nextKeyGen) {
+  const dirStr = dirByte === V4_DIR_O2G ? "o2g" : dirByte === V4_DIR_G2O ? "g2o" : null;
+  if (!dirStr) throw new Error("invalid v4 direction byte");
+  return hkdfSha256(tk, enc.encode("bashboard-v4-rekey"), concat(enc.encode(dirStr), transcriptHash, be32(nextKeyGen)), 32);
+}
+async function v4DeriveNextEpochCK(ck, channelID, nextEpoch) {
+  return hkdfSha256(ck, enc.encode("bashboard-v4-epoch"), concat(lp16(enc.encode(channelID)), be64(nextEpoch)), 32);
+}
+async function v4DeriveReseedCK(ck, sNew, channelID, nextEpoch) {
+  if (!(sNew instanceof Uint8Array) || sNew.length !== V4_SECRET_BYTES) throw new Error("reseed secret must be 32 bytes");
+  const ikm = concat(ck, sNew);
+  try { return await hkdfSha256(ikm, enc.encode("bashboard-v4-reseed"), concat(lp16(enc.encode(channelID)), be64(nextEpoch)), 32); }
+  finally { zeroBytes(ikm); }
+}
+async function v4DeriveConfirmKey(nextCK, channelID, nextEpoch) {
+  return hkdfExpand32(nextCK, concat(enc.encode("bashboard-v4-confirm"), lp16(enc.encode(channelID)), be64(nextEpoch)));
+}
+async function v4ComputeRatchetProofP(kConf, transcriptHash, nextEpoch) {
+  return hmacSha256(kConf, concat(enc.encode("ACK"), transcriptHash, be64(nextEpoch)));
+}
+async function v4ComputeRatchetProofO(kConf, transcriptHash, nextEpoch, proofP) {
+  return hmacSha256(kConf, concat(enc.encode("COMMIT"), transcriptHash, be64(nextEpoch), proofP));
+}
+async function v4DeriveEpochMix(tk, nextCK, dirByte, transcriptHash, nextEpoch, nextKeyGen) {
+  const dirStr = dirByte === V4_DIR_O2G ? "o2g" : dirByte === V4_DIR_G2O ? "g2o" : null;
+  if (!dirStr) throw new Error("invalid v4 direction byte");
+  const ikm = concat(tk, nextCK);
+  try {
+    return await hkdfSha256(ikm, enc.encode("bashboard-v4-epoch-mix"),
+      concat(enc.encode(dirStr), transcriptHash, be64(nextEpoch), be32(nextKeyGen)), 32);
+  } finally { zeroBytes(ikm); }
+}
+function v4Nonce(dirByte, keyGen, seqNo) {
+  if (dirByte !== V4_DIR_O2G && dirByte !== V4_DIR_G2O) throw new Error("invalid v4 direction byte");
+  if (!Number.isSafeInteger(keyGen) || keyGen < 0 || keyGen >= V4_KEY_GEN_LIMIT) throw new Error("v4 key_gen limit reached");
+  if (!Number.isSafeInteger(seqNo) || seqNo < 0 || seqNo >= V4_SEQ_LIMIT) throw new Error("v4 seq_no limit reached");
+  return concat(Uint8Array.of(dirByte), be24(keyGen), be64(seqNo));
+}
+function v4FrameAAD(version, flags, dirByte, epoch, keyGen, seqNo, channelID, transcriptHash) {
+  if (dirByte !== V4_DIR_O2G && dirByte !== V4_DIR_G2O) throw new Error("invalid v4 direction byte");
+  if (keyGen < 0 || keyGen >= V4_KEY_GEN_LIMIT || seqNo < 0 || seqNo >= V4_SEQ_LIMIT) throw new Error("v4 counter limit reached");
+  return concat(
+    enc.encode("FSR-V4/data"),
+    Uint8Array.of(version, flags, dirByte),
+    be64(epoch),
+    be24(keyGen),
+    be64(seqNo),
+    lp16(enc.encode(channelID)),
+    transcriptHash,
+  );
+}
+function v4ParseHeader(wire) {
+  if (!(wire instanceof Uint8Array) || wire.length < V4_FRAME_OVERHEAD) return null;
+  const dv = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  const seqNoBig = dv.getBigUint64(6, false);
+  return { version: wire[0], flags: wire[1], keyGen: dv.getUint32(2, false), seqNo: Number(seqNoBig), seqNoBig };
+}
+
+class V4DirCipher {
+  constructor(dir, channelID, transcriptHash, epoch, tk, keyBytes, cryptoKey, keyGen, now) {
+    Object.assign(this, { dir, channelID, transcriptHash, epoch, tk, keyBytes, cryptoKey, keyGen,
+      seqNo: 0, poisoned: false, bytesInGen: 0, framesInGen: 0, genStarted: now });
+  }
+  static async create(dir, channelID, transcriptHash, epoch, tk, keyGen, now = Date.now()) {
+    if (keyGen < 0 || keyGen >= V4_KEY_GEN_LIMIT) throw new Error("v4 key_gen limit reached");
+    const tkCopy = new Uint8Array(tk);
+    const keyBytes = await v4DeriveTrafficKey(tkCopy, dir, keyGen);
+    try {
+      const cryptoKey = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+      return new V4DirCipher(dir, channelID, new Uint8Array(transcriptHash), epoch, tkCopy, keyBytes, cryptoKey, keyGen, now);
+    } catch (e) {
+      zeroBytes(tkCopy); zeroBytes(keyBytes); throw e;
+    }
+  }
+  poison() {
+    this.poisoned = true;
+    this.cryptoKey = null;
+    zeroBytes(this.tk);
+    zeroBytes(this.keyBytes);
+  }
+  needsRekey(now = Date.now(), maxIntervalMs = V4_REKEY_INTERVAL_MS, maxBytes = V4_REKEY_BYTES, maxFrames = V4_REKEY_FRAMES) {
+    if (this.poisoned) return false;
+    if (maxBytes > 0 && this.bytesInGen >= maxBytes) return true;
+    if (maxFrames > 0 && this.framesInGen >= maxFrames) return true;
+    if (maxIntervalMs > 0 && this.framesInGen > 0 && now - this.genStarted >= maxIntervalMs) return true;
+    return false;
+  }
+  // CRITICAL (Finding F2): check counter limits and increment seqNo strictly BEFORE crypto.subtle.encrypt.
+  async seal(flags, plaintextBytes) {
+    if (this.poisoned || !this.cryptoKey) throw new Error("v4 channel poisoned");
+    if (this.keyGen >= V4_KEY_GEN_LIMIT || this.seqNo >= V4_SEQ_LIMIT) {
+      this.poison();
+      throw new Error("v4 counter limit reached");
+    }
+    const useGen = this.keyGen, useSeq = this.seqNo, useEpoch = this.epoch;
+    this.seqNo++; // STRICTLY BEFORE encrypt (Finding F2)
+    let nonce, aad, ct;
+    try {
+      nonce = v4Nonce(this.dir, useGen, useSeq);
+      aad = v4FrameAAD(V4_WIRE_VERSION, flags, this.dir, useEpoch, useGen, useSeq, this.channelID, this.transcriptHash);
+      ct = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, this.cryptoKey, plaintextBytes));
+    } catch (e) {
+      this.poison();
+      throw e;
+    }
+    const header = concat(Uint8Array.of(V4_WIRE_VERSION, flags), be32(useGen), be64(useSeq));
+    this.bytesInGen += plaintextBytes.length;
+    this.framesInGen++;
+    return concat(header, ct);
+  }
+  async open(wire) {
+    if (this.poisoned || !this.cryptoKey) throw new Error("v4 channel poisoned");
+    const hdr = v4ParseHeader(wire);
+    if (!hdr || hdr.version !== V4_WIRE_VERSION || hdr.keyGen !== this.keyGen || hdr.seqNoBig !== BigInt(this.seqNo) ||
+        hdr.keyGen >= V4_KEY_GEN_LIMIT || hdr.seqNoBig >= BigInt(V4_SEQ_LIMIT)) {
+      this.poison();
+      throw new Error("v4 frame malformed or out of order");
+    }
+    let pt;
+    try {
+      const nonce = v4Nonce(this.dir, hdr.keyGen, hdr.seqNo);
+      const aad = v4FrameAAD(hdr.version, hdr.flags, this.dir, this.epoch, hdr.keyGen, hdr.seqNo, this.channelID, this.transcriptHash);
+      pt = new Uint8Array(await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, this.cryptoKey, wire.subarray(V4_HEADER_BYTES)));
+    } catch (e) {
+      this.poison();
+      throw new Error("v4 frame authentication failed");
+    }
+    this.seqNo++;
+    this.bytesInGen += pt.length;
+    this.framesInGen++;
+    return { flags: hdr.flags, plaintext: pt };
+  }
+  async rekey(now = Date.now()) {
+    if (this.poisoned) throw new Error("v4 channel poisoned");
+    const nextGen = this.keyGen + 1;
+    if (nextGen >= V4_KEY_GEN_LIMIT) { this.poison(); throw new Error("v4 key_gen limit reached"); }
+    let nextTK = null, nextK = null;
+    try {
+      nextTK = await v4DeriveRekey(this.tk, this.dir, this.transcriptHash, nextGen);
+      nextK = await v4DeriveTrafficKey(nextTK, this.dir, nextGen);
+      const nextCK = await crypto.subtle.importKey("raw", nextK, "AES-GCM", false, ["encrypt", "decrypt"]);
+      zeroBytes(this.tk); zeroBytes(this.keyBytes);
+      this.tk = nextTK; this.keyBytes = nextK; this.cryptoKey = nextCK;
+      this.keyGen = nextGen; this.seqNo = 0; this.bytesInGen = 0; this.framesInGen = 0; this.genStarted = now;
+      return nextGen;
+    } catch (e) {
+      zeroBytes(nextTK); zeroBytes(nextK); this.poison(); throw e;
+    }
+  }
+  async mixEpoch(nextEpoch, nextCK, now = Date.now()) {
+    if (this.poisoned) throw new Error("v4 channel poisoned");
+    if (nextEpoch !== this.epoch + 1) { this.poison(); throw new Error("v4 epoch mismatch"); }
+    const nextGen = this.keyGen + 1;
+    if (nextGen >= V4_KEY_GEN_LIMIT) { this.poison(); throw new Error("v4 key_gen limit reached"); }
+    let nextTK = null, nextK = null;
+    try {
+      nextTK = await v4DeriveEpochMix(this.tk, nextCK, this.dir, this.transcriptHash, nextEpoch, nextGen);
+      nextK = await v4DeriveTrafficKey(nextTK, this.dir, nextGen);
+      const nextKey = await crypto.subtle.importKey("raw", nextK, "AES-GCM", false, ["encrypt", "decrypt"]);
+      zeroBytes(this.tk); zeroBytes(this.keyBytes);
+      this.tk = nextTK; this.keyBytes = nextK; this.cryptoKey = nextKey;
+      this.epoch = nextEpoch; this.keyGen = nextGen; this.seqNo = 0; this.bytesInGen = 0; this.framesInGen = 0; this.genStarted = now;
+      return nextGen;
+    } catch (e) {
+      zeroBytes(nextTK); zeroBytes(nextK); this.poison(); throw e;
+    }
+  }
+  // Seam 3 / Finding F5 safe: creates a candidate mixed cipher WITHOUT mutating this instance.
+  async cloneAndMixEpoch(nextEpoch, nextCK, now = Date.now()) {
+    if (this.poisoned) throw new Error("v4 channel poisoned");
+    if (nextEpoch !== this.epoch + 1) throw new Error("v4 epoch mismatch");
+    const nextGen = this.keyGen + 1;
+    if (nextGen >= V4_KEY_GEN_LIMIT) throw new Error("v4 key_gen limit reached");
+    const nextTK = await v4DeriveEpochMix(this.tk, nextCK, this.dir, this.transcriptHash, nextEpoch, nextGen);
+    try {
+      return await V4DirCipher.create(this.dir, this.channelID, this.transcriptHash, nextEpoch, nextTK, nextGen, now);
+    } finally {
+      zeroBytes(nextTK);
+    }
+  }
+}
+
+class V4ChannelCipher {
+  constructor(role, channelID, transcriptHash, send, recv) {
+    Object.assign(this, { role, channelID, transcriptHash, send, recv });
+  }
+  static async create(role, channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch, ck, now = Date.now()) {
+    if (role !== "owner" && role !== "guest") throw new Error("invalid v4 role");
+    if (!v4ValidateHello(V4_VERSION, pqMode, pqSuite, "")) throw new Error("unsupported pq_mode or pq_suite");
+    const th = await v4TranscriptHash(channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch);
+    const roots = await v4DeriveChannelRoots(ck, th);
+    try {
+      const isOwner = role === "owner";
+      const sendDir = isOwner ? V4_DIR_O2G : V4_DIR_G2O, recvDir = isOwner ? V4_DIR_G2O : V4_DIR_O2G;
+      const sendTK = isOwner ? roots.tkO2G : roots.tkG2O, recvTK = isOwner ? roots.tkG2O : roots.tkO2G;
+      const sc = await V4DirCipher.create(sendDir, channelID, th, epoch, sendTK, 0, now);
+      let rc;
+      try { rc = await V4DirCipher.create(recvDir, channelID, th, epoch, recvTK, 0, now); }
+      catch (e) { sc.poison(); throw e; }
+      return new V4ChannelCipher(role, channelID, th, sc, rc);
+    } finally {
+      zeroBytes(roots.prk); zeroBytes(roots.tkO2G); zeroBytes(roots.tkG2O); zeroBytes(roots.kO2G); zeroBytes(roots.kG2O);
+    }
+  }
+  poison() {
+    if (this.send) this.send.poison();
+    if (this.recv) this.recv.poison();
+  }
+}
+
+// v4 sealed invite (K_invite_seal derived from 32-byte S) & 32-byte vouch QR (0x14)
+async function inviteAADV4(guestID, ownerID, projectID) {
+  const label = enc.encode("bashboard-invite-seal-v4\n");
+  return concat(label, Uint8Array.of(1), hexBytes(guestID), hexBytes(ownerID), hexBytes(projectID));
+}
+async function sealInviteV4(secret, seal, nonce) {
+  nonce = nonce || crypto.getRandomValues(new Uint8Array(12));
+  const aad = await inviteAADV4(seal.guestID, seal.ownerID, seal.projectID);
+  const plain = { v: 4, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
+    project_id: seal.projectID, project_name: seal.projectName, nonce: seal.nonce, via: seal.via };
+  if (seal.vouchFrom) plain.vouch_from = seal.vouchFrom;
+  const keyBytes = await v4DeriveInviteSealKey(secret);
+  try {
+    const k = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, k, enc.encode(JSON.stringify(plain))));
+    return b64(concat(nonce, ct));
+  } finally { zeroBytes(keyBytes); }
+}
+async function openInviteV4(secret, blob, guestID, ownerID, projectID) {
+  let keyBytes = null;
+  try {
+    if (!(secret instanceof Uint8Array) || secret.length !== V4_SECRET_BYTES) return null;
+    const raw = unb64(blob);
+    if (raw.length < 12 + 16) return null;
+    const aad = await inviteAADV4(guestID, ownerID, projectID);
+    keyBytes = await v4DeriveInviteSealKey(secret);
+    const k = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+    const plain = dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: aad, tagLength: 128 }, k, raw.slice(12))));
+    const s = JSON.parse(plain);
+    if (!s || s.v !== 4 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
+    if (typeof s.owner_key !== "string" || await accountID("ed25519", s.owner_key) !== ownerID) return null;
+    if (typeof s.owner_name !== "string" || !s.owner_name || typeof s.project_name !== "string" || !s.project_name) return null;
+    if (typeof s.nonce !== "string" || unb64(s.nonce).length !== 16) return null;
+    if (!["code", "qr", "vouch", "reseed"].includes(s.via)) return null;
+    if (s.via !== "vouch" && s.vouch_from) return null;
+    return { ...s, guest_id: guestID };
+  } catch { return null; }
+  finally { zeroBytes(keyBytes); }
+}
+function packVouchQRV4({ alg, key, secret, label = "" }) {
+  const algByte = alg === "ed25519" ? 0x01 : alg === "p256" ? 0x02 : 0;
+  if (!algByte) throw new Error("unsupported vouch algorithm");
+  const rawKey = unb64(key);
+  if (rawKey.length !== KEYLEN[alg]) throw new Error("bad vouch key length");
+  if (!(secret instanceof Uint8Array) || secret.length !== V4_SECRET_BYTES) throw new Error("vouch secret must be 32 bytes");
+  const cleanLabel = String(label || "").trim();
+  if (cleanLabel && !validLabel(cleanLabel)) throw new Error("invalid vouch label");
+  const labelBytes = enc.encode(cleanLabel);
+  if (labelBytes.length > 160) throw new Error("vouch label too long");
+  return b64u(concat(Uint8Array.of(0x14, algByte), secret, rawKey, Uint8Array.of(labelBytes.length), labelBytes));
+}
+async function parseVouchQRV4(payload) {
+  let s = String(payload || "").trim();
+  const hashIdx = s.indexOf("#");
+  if (hashIdx >= 0) s = s.slice(hashIdx + 1);
+  const raw = unb64u(s);
+  if (raw.length < 2 + V4_SECRET_BYTES + 32 + 1 || raw[0] !== 0x14) throw new Error("not a v4 vouch QR");
+  const alg = raw[1] === 0x01 ? "ed25519" : raw[1] === 0x02 ? "p256" : null;
+  if (!alg) throw new Error("unknown vouch key algorithm");
+  const keyLen = KEYLEN[alg], minLen = 2 + V4_SECRET_BYTES + keyLen + 1;
+  if (raw.length < minLen) throw new Error("v4 vouch QR too short");
+  const labelLen = raw[2 + V4_SECRET_BYTES + keyLen];
+  if (raw.length !== minLen + labelLen) throw new Error("v4 vouch QR label length mismatch");
+  const secret = raw.slice(2, 2 + V4_SECRET_BYTES);
+  const key = b64(raw.slice(2 + V4_SECRET_BYTES, 2 + V4_SECRET_BYTES + keyLen));
+  const label = labelLen ? dec.decode(raw.slice(minLen)) : "";
+  if (label && !validLabel(label)) throw new Error("invalid vouch label");
+  const deviceID = await accountID(alg, key);
+  const hash = await codeHash(secret);
+  return { alg, key, deviceID, secret, label, codeHash: hash };
+}
+
 // ---------------------------------------------------------------- QR (byte mode, ECC M, versions 1–10)
 const QR_BLOCKS = { 1: [26, 10, 1, 16, 0, 0], 2: [44, 16, 1, 28, 0, 0], 3: [70, 26, 1, 44, 0, 0], 4: [100, 18, 2, 32, 0, 0],
   5: [134, 24, 2, 43, 0, 0], 6: [172, 16, 4, 27, 0, 0], 7: [196, 18, 4, 31, 0, 0], 8: [242, 22, 2, 38, 2, 39],
@@ -372,17 +755,36 @@ function qrSvg(text) {
   return svg + "</svg>";
 }
 
-// ---------------------------------------------------------------- storage (IndexedDB)
+// ---------------------------------------------------------------- storage (IndexedDB v2 + multi-tab PSK store)
 let dbp;
-function idb(store, mode, f) {
+function openDB() {
   dbp ||= new Promise((ok, no) => {
-    const r = indexedDB.open("bashboard-loader", 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore("kv"); r.result.createObjectStore("pins"); };
+    const r = indexedDB.open("bashboard-loader", 2);
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+      if (!db.objectStoreNames.contains("pins")) db.createObjectStore("pins");
+      if (!db.objectStoreNames.contains("psks")) db.createObjectStore("psks");
+    };
     r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
   });
-  return dbp.then(db => new Promise((ok, no) => {
+  return dbp;
+}
+function idb(store, mode, f) {
+  return openDB().then(db => new Promise((ok, no) => {
     const t = db.transaction(store, mode), r = f(t.objectStore(store));
-    t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error);
+    t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error || new Error("idb-abort"));
+  }));
+}
+function idbTx(store, mode, f) {
+  return openDB().then(db => new Promise((ok, no) => {
+    const t = db.transaction(store, mode);
+    let result;
+    t.oncomplete = () => ok(result);
+    t.onerror = () => no(t.error || new Error("idb-error"));
+    t.onabort = () => no(t.error || new Error("idb-cas-conflict"));
+    try { f(t.objectStore(store), t, v => { result = v; }); }
+    catch (e) { try { t.abort(); } catch {} no(e); }
   }));
 }
 const dbGet = (s, k) => idb(s, "readonly", o => o.get(k));
@@ -390,8 +792,154 @@ const dbPut = (s, k, v) => idb(s, "readwrite", o => o.put(v, k));
 const dbDel = (s, k) => idb(s, "readwrite", o => o.delete(k));
 const dbAll = s => idb(s, "readonly", o => o.getAll());
 
+// Multi-tab / multi-board safe PSK coordination:
+//   1. navigator.locks.request("bb-psk-" + ownerID, ...) (with in-process async mutex fallback)
+//   2. Single-transaction IndexedDB Compare-And-Swap (aborts if stored epoch !== expectedEpoch)
+//   3. BroadcastChannel("bb-psk") so sibling tabs refresh metadata without clobbering CK_{e+1}.
+const pskLocalLocks = new Map();
+const pskMeta = new Map(); // ownerID -> { epoch, authTier, pqMode, pqSuite }
+let pskBC = null;
+try {
+  if (typeof BroadcastChannel !== "undefined") {
+    pskBC = new BroadcastChannel("bb-psk");
+    pskBC.onmessage = e => {
+      const m = e && e.data;
+      if (!m || !m.ownerID) return;
+      if (m.t === "psk-updated") {
+        pskMeta.set(m.ownerID, { epoch: m.epoch, authTier: m.authTier || "", pqMode: m.pqMode || V4_PQ_MODE_PSK, pqSuite: m.pqSuite || V4_PQ_SUITE_PSK_V1 });
+        if (typeof renderBoards === "function" && session) renderBoards();
+      } else if (m.t === "psk-deleted") {
+        pskMeta.delete(m.ownerID);
+        if (typeof renderBoards === "function" && session) renderBoards();
+      }
+    };
+  }
+} catch {}
+
+function withPskLock(ownerID, fn) {
+  const lockName = "bb-psk-" + ownerID;
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request(lockName, fn);
+  }
+  const prev = pskLocalLocks.get(lockName) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  pskLocalLocks.set(lockName, next.catch(() => {}));
+  return next;
+}
+function pskNotify(msg) {
+  if (msg.t === "psk-updated") pskMeta.set(msg.ownerID, { epoch: msg.epoch, authTier: msg.authTier || "", pqMode: msg.pqMode || V4_PQ_MODE_PSK, pqSuite: msg.pqSuite || V4_PQ_SUITE_PSK_V1 });
+  else if (msg.t === "psk-deleted") pskMeta.delete(msg.ownerID);
+  if (pskBC) try { pskBC.postMessage(msg); } catch {}
+}
+async function loadPskMeta() {
+  pskMeta.clear();
+  const rows = (await dbAll("psks").catch(() => [])) || [];
+  for (const r of rows) {
+    if (r && r.ownerID) pskMeta.set(r.ownerID, { epoch: r.epoch, authTier: r.authTier || "", pqMode: r.pqMode || V4_PQ_MODE_PSK, pqSuite: r.pqSuite || V4_PQ_SUITE_PSK_V1 });
+  }
+}
+async function pskGet(ownerID) {
+  return withPskLock(ownerID, () => dbGet("psks", ownerID));
+}
+async function pskPutCAS(ownerID, expectedEpoch, nextRecord) {
+  return idbTx("psks", "readwrite", (os, tx, setRes) => {
+    const req = os.get(ownerID);
+    req.onsuccess = () => {
+      const cur = req.result || null;
+      const curEp = cur ? cur.epoch : null;
+      if (curEp !== expectedEpoch) { tx.abort(); return; }
+      os.put(nextRecord, ownerID);
+      setRes(nextRecord);
+    };
+  });
+}
+async function pskInstallOrReseed(ownerID, deviceID, secretBytes, mode) {
+  return withPskLock(ownerID, async () => {
+    const cid = v4ChannelID(ownerID, deviceID);
+    const cur = await dbGet("psks", ownerID);
+    if (!cur) {
+      const ck0 = await v4DeriveCK0(secretBytes, cid);
+      const authTier = mode === "link" ? "link" : mode === "vouch" ? "vouch" : mode === "reseed" ? "reseed" : "qr";
+      const rec = { ownerID, deviceID, pqMode: V4_PQ_MODE_PSK, pqSuite: V4_PQ_SUITE_PSK_V1,
+        authTier, epoch: 0, ck: b64(ck0), updatedAt: new Date().toISOString() };
+      zeroBytes(ck0);
+      await pskPutCAS(ownerID, null, rec);
+      pskNotify({ t: "psk-updated", ownerID, epoch: 0, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
+      return { epoch: 0, authTier, reseeded: false };
+    }
+    const nextEp = cur.epoch + 1;
+    const curCK = unb64(cur.ck);
+    let nextCK = null;
+    try {
+      nextCK = await v4DeriveReseedCK(curCK, secretBytes, cid, nextEp);
+      const authTier = (mode === "qr" || mode === "reseed") ? "reseed" : (cur.authTier || mode || "qr");
+      const rec = { ownerID, deviceID, pqMode: cur.pqMode || V4_PQ_MODE_PSK, pqSuite: cur.pqSuite || V4_PQ_SUITE_PSK_V1,
+        authTier, epoch: nextEp, ck: b64(nextCK), updatedAt: new Date().toISOString() };
+      await pskPutCAS(ownerID, cur.epoch, rec);
+      pskNotify({ t: "psk-updated", ownerID, epoch: nextEp, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
+      return { epoch: nextEp, authTier, reseeded: true };
+    } finally {
+      zeroBytes(curCK); zeroBytes(nextCK);
+    }
+  });
+}
+async function pskAdvanceEpoch(ownerID, deviceID, expectedEpoch, sNew = null) {
+  return withPskLock(ownerID, async () => {
+    const cid = v4ChannelID(ownerID, deviceID);
+    const cur = await dbGet("psks", ownerID);
+    if (!cur || cur.epoch !== expectedEpoch) throw new Failure("epoch-mismatch");
+    const nextEp = expectedEpoch + 1;
+    const curCK = unb64(cur.ck);
+    let nextCK = null;
+    try {
+      nextCK = sNew
+        ? await v4DeriveReseedCK(curCK, sNew, cid, nextEp)
+        : await v4DeriveNextEpochCK(curCK, cid, nextEp);
+      const authTier = sNew ? "reseed" : (cur.authTier || "qr");
+      const rec = { ownerID, deviceID, pqMode: cur.pqMode || V4_PQ_MODE_PSK, pqSuite: cur.pqSuite || V4_PQ_SUITE_PSK_V1,
+        authTier, epoch: nextEp, ck: b64(nextCK), updatedAt: new Date().toISOString() };
+      await pskPutCAS(ownerID, expectedEpoch, rec);
+      pskNotify({ t: "psk-updated", ownerID, epoch: nextEp, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
+      return { epoch: nextEp, nextCK: new Uint8Array(nextCK), authTier };
+    } finally {
+      zeroBytes(curCK); zeroBytes(nextCK);
+    }
+  });
+}
+async function pskInstallVouchCK0(ownerID, deviceID, secretBytes) {
+  return withPskLock(ownerID, async () => {
+    const cur = await dbGet("psks", ownerID);
+    if (cur) return { epoch: cur.epoch, authTier: cur.authTier || "vouch", existed: true };
+    const cid = v4ChannelID(ownerID, deviceID);
+    const ck0 = await v4DeriveCK0(secretBytes, cid);
+    const rec = { ownerID, deviceID, pqMode: V4_PQ_MODE_PSK, pqSuite: V4_PQ_SUITE_PSK_V1,
+      authTier: "vouch", epoch: 0, ck: b64(ck0), updatedAt: new Date().toISOString() };
+    zeroBytes(ck0);
+    await pskPutCAS(ownerID, null, rec);
+    pskNotify({ t: "psk-updated", ownerID, epoch: 0, authTier: "vouch", pqMode: rec.pqMode, pqSuite: rec.pqSuite });
+    return { epoch: 0, authTier: "vouch", existed: false };
+  });
+}
+function pqTierLabel(meta) {
+  if (!meta) return "Legacy v3";
+  if (meta.authTier === "qr" || meta.authTier === "reseed") return "In-person PQ verified";
+  if (meta.authTier === "vouch") return "PQ vouched";
+  if (meta.authTier === "link") return "Link-paired (re-seed in person for full PQ)";
+  return "Post-quantum v4";
+}
+async function pskDelete(ownerID) {
+  return withPskLock(ownerID, async () => {
+    await dbDel("psks", ownerID);
+    pskNotify({ t: "psk-deleted", ownerID });
+  });
+}
+async function isOwnerPQPinned(ownerID) {
+  const [pin, psk] = await Promise.all([dbGet("pins", pinKey(ownerID)), dbGet("psks", ownerID)]);
+  return !!(psk || (pin && (pin.pqMode || (pin.minV && pin.minV >= 4))));
+}
+
 let session = null, device = null, name = ""; // session {id, token, expires}; device {alg,key,priv,label,id}
-let activeCode = null, spentCodes = [], freshLine = "";
+let activeCode = null, spentCodes = [], activeVouch = null, spentVouches = [], freshLine = "";
 async function loadDevice() {
   device = await dbGet("kv", "device");
   if (!device) { device = { ...(await newDeviceKey()), label: defaultLabel() }; await dbPut("kv", "device", device); }
@@ -401,23 +949,35 @@ function defaultLabel() {
   const ua = navigator.userAgent, os = /Android|iPhone|iPad|Mac|Windows|CrOS|Linux/.exec(ua), br = /Firefox|Edg|Chrome|Safari/.exec(ua);
   return [os && os[0].replace("CrOS", "Chromebook"), br && br[0].replace("Edg", "Edge")].filter(Boolean).join(" ") || "Browser";
 }
-async function certificate() { // a stable DTLS certificate, renewed before it runs out
-  let c = await dbGet("kv", "cert");
-  if (!c || c.expires < Date.now() + 864e5) {
-    c = await RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256", expires: 300 * 864e5 });
-    await dbPut("kv", "cert", c);
-  }
-  return c;
+async function certificate() { // ephemeral per-call DTLS certificate (no static fingerprint linkability)
+  if (!certificate._cleaned) { certificate._cleaned = true; dbDel("kv", "cert").catch(() => {}); }
+  return RTCPeerConnection.generateCertificate({ name: "ECDSA", namedCurve: "P-256" });
 }
 const pinKey = ownerID => ownerID;
 async function newCode(shared = false) {
   return { secret: b64(crypto.getRandomValues(new Uint8Array(16))), shared, createdAt: new Date().toISOString() };
 }
+async function newVouchSecret() {
+  return { secret: b64(crypto.getRandomValues(new Uint8Array(V4_SECRET_BYTES))), createdAt: new Date().toISOString() };
+}
 async function ensureCode() {
   activeCode = await dbGet("kv", "activeCode");
   if (!activeCode) { activeCode = await newCode(); await dbPut("kv", "activeCode", activeCode); }
   spentCodes = (await dbGet("kv", "spentCodes")) || [];
+  activeVouch = await dbGet("kv", "activeVouch");
+  if (!activeVouch || !activeVouch.secret || unb64(activeVouch.secret).length !== V4_SECRET_BYTES) {
+    activeVouch = await newVouchSecret();
+    await dbPut("kv", "activeVouch", activeVouch);
+  }
+  spentVouches = (await dbGet("kv", "spentVouches")) || [];
   return activeCode;
+}
+async function rotateVouchSecret() {
+  if (!activeVouch) await ensureCode();
+  spentVouches = [{ secret: activeVouch.secret, accepted: [], createdAt: activeVouch.createdAt || new Date().toISOString() }, ...spentVouches].slice(0, 10);
+  await dbPut("kv", "spentVouches", spentVouches);
+  activeVouch = await newVouchSecret();
+  await dbPut("kv", "activeVouch", activeVouch);
 }
 async function rotateCode(ownerName, firstOwnerID, firstProjectID, vouch = false) {
   if (!activeCode) await ensureCode();
@@ -815,6 +1375,18 @@ async function qrSealClaim(secretB64, aad, plain, nonceB64) {
     { name: "AES-GCM", iv: nonce, additionalData: enc.encode(aad), tagLength: 128 }, ck, enc.encode(JSON.stringify(plain))));
   return b64(concat(nonce, ct));
 }
+async function qrSealClaimV4(secretB64, aad, plain, nonceB64) {
+  const raw = unb64(secretB64);
+  let key = null;
+  try {
+    key = await v4DeriveClaimKey(raw);
+    const ck = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
+    const nonce = unb64(nonceB64);
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: enc.encode(aad), tagLength: 128 }, ck, enc.encode(JSON.stringify(plain))));
+    return b64(concat(nonce, ct));
+  } finally { zeroBytes(raw); zeroBytes(key); }
+}
 function maybeRouteFragment() {
   if (!fragmentInvite) return;
   if (fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; return; }
@@ -824,24 +1396,38 @@ function maybeRouteFragment() {
 }
 async function routeFragment(f) {
   if (f.type === "enroll") return handleEnroll(f);
+  if (f.type === "vouch") return handleVouchFragment(f);
   return handleGuestQR(f);
+}
+async function handleVouchFragment(f) {
+  setPane(true);
+  const det = $("#device-panel");
+  if (det) det.open = true;
+  const box = $("#add-code");
+  if (box) box.value = f.raw || "";
+  await addDevice();
 }
 async function handleGuestQR(f) {
   const ownerID = await accountID("ed25519", f.ownerKey);
   const pin = await dbGet("pins", pinKey(ownerID));
   if (pin && pin.key !== f.ownerKey) { note(say("key-changed", pin.ownerName || ""), true); return; }
+  const isV4 = f.v === 4;
   const key = ownerID + "/" + f.projectID;
   const a = accepted[key];
-  if (a) {
+  const existingPsk = isV4 ? await pskGet(ownerID) : null;
+  // Short-circuit only when the guest is already accepted AND this invite would neither
+  // re-seed (0x13), nor upgrade an unmigrated v3 board to v4, nor upgrade a link-tier PSK to in-person.
+  const needsV4Claim = isV4 && (f.type === "reseed" || !existingPsk || (f.type === "qr" && existingPsk.authTier === "link"));
+  if (a && !needsV4Claim) {
     openBoard({ owner_id: ownerID, project_id: f.projectID, shared: true, twice: false, all: !!a.all,
       seal: { owner_id: ownerID, project_id: f.projectID, owner_name: a.owner, project_name: a.project, via: a.via || "code", vouch_from: a.vouchFrom } }, true);
     note(`You are already a guest of ${a.project}.`, false);
     return;
   }
-  const id = await qrInviteID(f.secret);
+  const id = isV4 ? await v4InviteID(unb64(f.secret)) : await qrInviteID(f.secret);
   let p = qrFind(id);
   if (!p) {
-    p = { inviteID: id, mode: f.type, ownerID, projectID: f.projectID, ownerKey: f.ownerKey,
+    p = { inviteID: id, v: isV4 ? 4 : 3, mode: f.type, ownerID, projectID: f.projectID, ownerKey: f.ownerKey,
       secret: f.secret, created: Date.now(), expires: Date.now() + QR_TTL_MS, state: "asking", sentAt: 0 };
     qrPending.push(p);
   }
@@ -851,7 +1437,7 @@ async function handleGuestQR(f) {
     p.code12 = await safetyCode(f.ownerKey, device.alg, device.key);
   }
   await saveQrInvites();
-  if (!p.reply) note("A board invite is waiting. Asking to join…", false);
+  if (!p.reply) note(f.type === "reseed" ? "Refreshing post-quantum key…" : "A board invite is waiting. Asking to join…", false);
   renderBoards();
   await qrSendClaim(id);
 }
@@ -863,13 +1449,15 @@ async function qrSendClaim(id) {
   p.sentAt = Date.now();
   try {
     const nonce = b64(crypto.getRandomValues(new Uint8Array(12)));
-    const msg = join("bashboard-guest-qr-claim-v3", p.mode, p.ownerID, p.projectID, p.inviteID,
-      session.id, device.alg, device.key, name, device.label);
+    const isV4 = p.v === 4;
+    const msg = join(isV4 ? "bashboard-guest-qr-claim-v4" : "bashboard-guest-qr-claim-v3",
+      p.mode, p.ownerID, p.projectID, p.inviteID, session.id, device.alg, device.key, name, device.label);
     const sig = await sign(device, msg);
-    const plain = { v: 1, mode: p.mode, owner_id: p.ownerID, project_id: p.projectID, invite_id: p.inviteID,
+    const plain = { v: isV4 ? 4 : 1, mode: p.mode, owner_id: p.ownerID, project_id: p.projectID, invite_id: p.inviteID,
       guest_id: session.id, alg: device.alg, key: device.key, name, label: device.label, nonce, sig };
-    const aad = join("bashboard-guest-qr-v3\nclaim", p.mode, p.ownerID, p.projectID, p.inviteID, session.id);
-    const blob = await qrSealClaim(p.secret, aad, plain, nonce);
+    const aad = join(isV4 ? "bashboard-guest-qr-v4\nclaim" : "bashboard-guest-qr-v3\nclaim",
+      p.mode, p.ownerID, p.projectID, p.inviteID, session.id);
+    const blob = isV4 ? await qrSealClaimV4(p.secret, aad, plain, nonce) : await qrSealClaim(p.secret, aad, plain, nonce);
     await rv("POST", "/v2/invites", { owner_id: session.id, project_id: p.inviteID, guest_id: p.ownerID, blob });
     p.state = "asked"; p.error = "";
   } catch (e) {
@@ -894,7 +1482,8 @@ async function qrTakeReply(p, inv, seal) {
   const other = pins.find(x => x.ownerName && x.ownerName.toLowerCase() === seal.owner_name.toLowerCase());
   p.reply = { invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal };
   p.code12 = await safetyCode(seal.owner_key, device.alg, device.key);
-  p.warn = other ? (p.mode === "qr"
+  const inPerson = p.mode === "qr" || p.mode === "reseed";
+  p.warn = other ? (inPerson
     ? `This is a different “${seal.owner_name}” than the one you already have. Only open if you scanned their screen in person.`
     : `This is a different “${seal.owner_name}” than the one you already have. Compare the digits before opening.`) : "";
   p.state = "confirm";
@@ -906,12 +1495,32 @@ async function qrAccept(p, inv0, seal0) {
   if (!inv || !seal) return;
   try {
     await rv("POST", "/v2/invites/accept", { owner_id: inv.owner_id, project_id: inv.project_id });
-    await pinOwner(seal);
+    let pqPin = null, reseeded = false;
+    if (p.v === 4) {
+      const sBytes = unb64(p.secret);
+      try {
+        const res = await pskInstallOrReseed(inv.owner_id, device.id, sBytes, p.mode);
+        pqPin = { pqMode: V4_PQ_MODE_PSK, pqSuite: V4_PQ_SUITE_PSK_V1, minV: 4, authTier: res.authTier };
+        reseeded = res.reseeded;
+      } finally { zeroBytes(sBytes); p.secret = ""; }
+    }
+    await pinOwner(seal, pqPin);
     await rememberBoard({ invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal, shared: false, twice: false });
     qrPending = qrPending.filter(x => x !== p);
     await saveQrInvites();
-    openBoard({ owner_id: inv.owner_id, project_id: inv.project_id, seal, shared: false, twice: false });
-    note("");
+    const key = inv.owner_id + "/" + inv.project_id;
+    if (p.v === 4) reseedGrace.set(key, Date.now() + 5000);
+    const existing = boards.get(key);
+    if (p.v === 4 && existing && existing.ch && !existing.ch.over) {
+      // Reconnect this board cleanly so the host promotes pending CK_{e+1} (or starts v4);
+      // active channels on OTHER boards of the same owner keep running uninterrupted.
+      existing.ch.end("reseed");
+      show(existing);
+      existing.reconnect(true);
+    } else {
+      openBoard({ owner_id: inv.owner_id, project_id: inv.project_id, seal, shared: false, twice: false });
+    }
+    note(p.v === 4 ? (reseeded ? "Post-quantum key refreshed." : "Post-quantum security active.") : "", false);
   } catch (e) { note(say(e.code || "network", seal.owner_name), true); }
   renderBoards();
 }
@@ -961,7 +1570,13 @@ async function qrHandleReceived(received) {
     const p = qrPending.find(x => x.ownerID === inv.owner_id && x.projectID === inv.project_id &&
       (x.state === "asking" || x.state === "asked"));
     if (!p) continue;
-    const seal = await openInvite(unb64(p.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+    const secBytes = unb64(p.secret);
+    let seal = null;
+    try {
+      seal = p.v === 4
+        ? await openInviteV4(secBytes, inv.blob, session.id, inv.owner_id, inv.project_id)
+        : await openInvite(secBytes, inv.blob, session.id, inv.owner_id, inv.project_id);
+    } finally { zeroBytes(secBytes); }
     if (!seal) continue;
     keys.add(inv.owner_id + "/" + inv.project_id);
     p.state = "replied"; p.sentAt = 0; p.removedAt = 0;
@@ -1065,28 +1680,53 @@ function socket() {
 const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
-const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added", "all"]);
+const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added", "all",
+  "rekey", "ratchet_prepare", "ratchet_commit"]);
+const ALARM_CODES = new Set(["owner-key", "key-changed", "pq-downgrade", "unsupported-pq", "no-psk"]);
 const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
 const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
 class Channel {
   constructor(board) {
-    Object.assign(this, { board, next: 1, wait: new Map(), queue: [], out: [], parts: new Map(), early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous" });
+    Object.assign(this, {
+      board, next: 1, wait: new Map(), queue: [], ctrlOut: [], dataOut: [], parts: new Map(),
+      early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous",
+      isV4: false, v4: null, pskEpoch: 0, pqMode: "", pqSuite: "", _initCK: null,
+      sending: false, sendPaused: false, pendingRatchet: null,
+      rekeyIntervalMs: V4_REKEY_INTERVAL_MS, rekeyBytes: V4_REKEY_BYTES, rekeyFrames: V4_REKEY_FRAMES,
+    });
     this.settled = new Promise(ok => this.settle = ok);
   }
   async open() {
     const { ownerID, projectID } = this.board;
+    const [pin, psk] = await Promise.all([dbGet("pins", pinKey(ownerID)), pskGet(ownerID)]);
+    const pinnedPQ = !!(pin && (pin.pqMode || (pin.minV && pin.minV >= 4)));
+    if (pinnedPQ && !psk) return this.end("no-psk");
+    if (psk) {
+      this.isV4 = true;
+      this.pskEpoch = psk.epoch;
+      this.pqMode = psk.pqMode || V4_PQ_MODE_PSK;
+      this.pqSuite = psk.pqSuite || V4_PQ_SUITE_PSK_V1;
+      try {
+        this._initCK = unb64(psk.ck);
+        if (this._initCK.length !== V4_SECRET_BYTES) throw new Error("bad ck length");
+      } catch {
+        zeroBytes(this._initCK); this._initCK = null;
+        return this.end("no-psk");
+      }
+    }
     const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
     if (this.over) return;
     const pc = this.pc = new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert] });
-    const dc = this.dc = pc.createDataChannel("bashboard-v3");
+    const dc = this.dc = pc.createDataChannel(this.isV4 ? "bashboard-v4" : "bashboard-v3");
+    if (this.isV4) dc.binaryType = "arraybuffer";
     this.nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
     pc.onicecandidate = e => this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
     pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
     pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.lost();
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
     dc.bufferedAmountLowThreshold = LOW_WATER;
-    dc.onbufferedamountlow = () => this.flush();
-    dc.onopen = () => { this.dcOpen = true; this.hello(); this.flush(); };
+    dc.onbufferedamountlow = () => this.drainOut();
+    dc.onopen = () => { this.dcOpen = true; this.hello(); this.drainOut(); };
     const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
     dc.onclose = () => then(() => this.lost());
     dc.onmessage = e => then(() => this.frame(e.data));
@@ -1126,34 +1766,222 @@ class Channel {
       setTimeout(() => this.later(() => this.end(code)), 1000);
     } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
   }
-  send(f) {
+  sendControl(f, opts = {}) {
     if (this.over) return;
-    this.out.push(typeof f === "string" ? f : JSON.stringify(f));
-    this.flush();
+    const item = {
+      json: typeof f === "string" ? f : (f ? JSON.stringify(f) : ""),
+      makeJson: opts.makeJson || null,
+      plain: !!opts.plain,
+      afterSend: opts.afterSend || null,
+    };
+    this.ctrlOut.push(item);
+    this.drainOut();
   }
-  flush() {
-    while (this.out.length && this.dc && this.dc.readyState === "open" && !this.over && this.dc.bufferedAmount <= HIGH_WATER) {
-      try { this.dc.send(this.out[0]); this.out.shift(); } catch { break; }
+  send(f) { this.sendControl(f, { plain: !this.isV4 || !this.v4 }); }
+  flush() { this.drainOut(); }
+  async drainOut() {
+    if (this.sending || this.over) return;
+    this.sending = true;
+    try {
+      while (!this.over && this.dc && this.dc.readyState === "open") {
+        let item = null, isControl = false;
+        if (this.ctrlOut.length) { item = this.ctrlOut.shift(); isControl = true; }
+        else if (!this.sendPaused && this.dataOut.length && this.dc.bufferedAmount <= HIGH_WATER) {
+          item = { json: this.dataOut.shift(), plain: !this.isV4 };
+        } else break;
+        const text = item.makeJson ? item.makeJson() : item.json;
+        if (!this.isV4 || item.plain) {
+          try { this.dc.send(text); } catch { this.end("dropped"); return; }
+          if (item.afterSend) {
+            try { await item.afterSend(); } catch { if (this.v4) this.v4.poison(); this.end("crypto-error"); return; }
+          }
+        } else {
+          if (!this.v4) { this.end("crypto-error"); return; }
+          let wire;
+          try {
+            wire = await this.v4.send.seal(V4_FLAG_DATA, enc.encode(text));
+          } catch {
+            this.v4.poison();
+            this.end("crypto-error");
+            return;
+          }
+          if (this.over || !this.dc || this.dc.readyState !== "open") {
+            this.v4.poison();
+            this.end("dropped");
+            return;
+          }
+          try {
+            this.dc.send(wire);
+          } catch {
+            // CRITICAL (Finding F2): ANY dc.send() error poisons cipher and closes channel immediately.
+            this.v4.poison();
+            this.end("dropped");
+            return;
+          }
+          if (item.afterSend) {
+            try { await item.afterSend(); } catch { this.v4.poison(); this.end("crypto-error"); return; }
+          }
+          // Layer A guest-initiated outbound RAM-only rekey (never while paused or for control frames).
+          if (!isControl && !this.sendPaused && this.v4 &&
+              this.v4.send.needsRekey(Date.now(), this.rekeyIntervalMs, this.rekeyBytes, this.rekeyFrames)) {
+            await this._sendOutboundRekeyInline();
+          }
+        }
+      }
+    } finally {
+      this.sending = false;
     }
   }
-  hello() { if (!this.said) { this.said = true; this.send({ t: "hello", v: 3, nonce: this.nonce }); } }
+  async _sendOutboundRekeyInline() {
+    if (!this.v4 || this.over || !this.dc || this.dc.readyState !== "open") return;
+    const nextGen = this.v4.send.keyGen + 1;
+    let wire;
+    try {
+      wire = await this.v4.send.seal(V4_FLAG_DATA, enc.encode(JSON.stringify({ t: "rekey", key_gen: nextGen })));
+    } catch { this.v4.poison(); this.end("crypto-error"); return; }
+    try { this.dc.send(wire); } catch { this.v4.poison(); this.end("dropped"); return; }
+    try { await this.v4.send.rekey(); } catch { this.v4.poison(); this.end("crypto-error"); }
+  }
+  triggerRekey() {
+    if (!this.isV4 || !this.v4 || this.over || this.sendPaused) return;
+    this.sendControl(null, {
+      makeJson: () => JSON.stringify({ t: "rekey", key_gen: this.v4.send.keyGen + 1 }),
+      afterSend: async () => { if (this.v4) await this.v4.send.rekey(); },
+    });
+  }
+  hello() {
+    if (this.said) return;
+    this.said = true;
+    if (this.isV4) {
+      this.sendControl({ t: "hello", v: V4_VERSION, nonce: this.nonce, pq_mode: this.pqMode, pq_suite: this.pqSuite, epoch: this.pskEpoch }, { plain: true });
+    } else {
+      this.sendControl({ t: "hello", v: 3, nonce: this.nonce }, { plain: true });
+    }
+  }
+  async decryptV4Inbound(wire) {
+    // Seam 3 implicit commit promotion (Finding F5 safe: candidate never mutates recv or clears pendingRatchet on failure).
+    const pr = this.pendingRatchet;
+    if (pr) {
+      const hdr = v4ParseHeader(wire);
+      if (hdr && hdr.version === V4_WIRE_VERSION && hdr.keyGen === this.v4.recv.keyGen + 1 && hdr.seqNoBig === 0n) {
+        const cand = await this.v4.recv.cloneAndMixEpoch(pr.epoch, pr.nextCK);
+        let opened;
+        try {
+          opened = await cand.open(wire);
+        } catch (e) {
+          cand.poison();
+          this.v4.poison();
+          throw e;
+        }
+        const oldRecv = this.v4.recv;
+        this.v4.recv = cand;
+        oldRecv.poison();
+        zeroBytes(pr.nextCK);
+        this.pendingRatchet = null;
+        this.pskEpoch = pr.epoch;
+        this.sendPaused = false;
+        this.drainOut();
+        return opened.plaintext;
+      }
+    }
+    const opened = await this.v4.recv.open(wire);
+    return opened.plaintext;
+  }
   async frame(data) {
     if (this.over) return;
+    let text = null;
+    if (!this.isV4 || !this.v4) {
+      if (typeof data !== "string" || enc.encode(data).length > MAX_FRAME) return this.end("bad-frame", true);
+      text = data;
+    } else if (!this.bound && typeof data === "string" && enc.encode(data).length <= MAX_FRAME) {
+      // Pre-bind cleartext error frame from owner if owner's ResolveHello failed before switching to binary.
+      let errObj = null;
+      try { errObj = JSON.parse(data); } catch {}
+      if (!errObj || typeof errObj !== "object" || errObj.t !== "error") {
+        this.v4.poison();
+        return this.end("bad-frame", true);
+      }
+      text = data;
+    } else {
+      // Post-hello in v4: EVERY frame MUST be binary AES-256-GCM.
+      let wire = null;
+      if (data instanceof ArrayBuffer) wire = new Uint8Array(data);
+      else if (data instanceof Uint8Array) wire = data;
+      else if (typeof Blob !== "undefined" && data instanceof Blob) wire = new Uint8Array(await data.arrayBuffer());
+      else {
+        this.v4.poison();
+        return this.end("bad-frame", true);
+      }
+      if (wire.length > MAX_FRAME + V4_FRAME_OVERHEAD + 1024) {
+        this.v4.poison();
+        return this.end("bad-frame", true);
+      }
+      let pt;
+      try { pt = await this.decryptV4Inbound(wire); }
+      catch {
+        if (this.v4) this.v4.poison();
+        return this.end("crypto-error");
+      }
+      try { text = dec.decode(pt); } catch { this.v4.poison(); return this.end("bad-frame"); }
+    }
     let f = null;
-    if (typeof data === "string" && enc.encode(data).length <= MAX_FRAME) try { f = JSON.parse(data); } catch {}
+    try { f = JSON.parse(text); } catch {}
     if (!f || typeof f !== "object" || Array.isArray(f) || !KNOWN.has(f.t)) return this.end("bad-frame", true);
     const { ownerID, projectID } = this.board;
     if (f.t === "hello") {
       if (this.ownerNonce) return this.end("bad-frame", true);
-      if (f.v !== 3) return this.end("version", true);
-      if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
-      this.ownerNonce = f.nonce;
-      this.hello();
-      const own = sdpFingerprint(this.pc.currentLocalDescription?.sdp), peer = sdpFingerprint(this.pc.currentRemoteDescription?.sdp);
-      if (!own || !peer) return this.end("owner-key");
-      this.fps = [own, peer];
-      this.send({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
-        sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, own, peer, f.nonce)) });
+      if (!this.isV4) {
+        if (await isOwnerPQPinned(ownerID)) return this.end("pq-downgrade", true);
+        if (f.v !== 3) return this.end("version", true);
+        if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
+        this.ownerNonce = f.nonce;
+        this.hello();
+        const own = sdpFingerprint(this.pc.currentLocalDescription?.sdp), peer = sdpFingerprint(this.pc.currentRemoteDescription?.sdp);
+        if (!own || !peer) return this.end("owner-key");
+        this.fps = [own, peer];
+        this.sendControl({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
+          sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, own, peer, f.nonce)) }, { plain: true });
+      } else {
+        // Unified FSR-v4 Mode 1 hello validation (Seam 1, fail closed).
+        if (typeof f.v !== "number" || f.v < V4_VERSION || !f.pq_mode) return this.end("pq-downgrade", true);
+        if (!v4ValidateHello(f.v, f.pq_mode, f.pq_suite, f.auth_mode)) return this.end("unsupported-pq", true);
+        if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
+        if (!Number.isSafeInteger(f.epoch) || f.epoch < 0) return this.end("bad-frame", true);
+        if (f.epoch > this.pskEpoch) {
+          if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
+          if (!this.board._epochStaleRetried) {
+            const fresh = await pskGet(ownerID).catch(() => null);
+            if (fresh && fresh.epoch >= f.epoch) {
+              this.board._epochStaleRetried = true;
+              return this.end("epoch-stale-retry");
+            }
+          }
+          return this.end("epoch-stale");
+        }
+        if (f.epoch + 1 < this.pskEpoch) {
+          if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
+          return this.end("bad-epoch");
+        }
+        this.ownerNonce = f.nonce;
+        this.hello();
+        const own = sdpFingerprint(this.pc.currentLocalDescription?.sdp), peer = sdpFingerprint(this.pc.currentRemoteDescription?.sdp);
+        if (!own || !peer) return this.end("owner-key");
+        this.fps = [own, peer];
+        if (!this._initCK) return this.end("no-psk");
+        const ck = this._initCK; this._initCK = null;
+        try {
+          const cid = v4ChannelID(ownerID, device.id);
+          this.v4 = await V4ChannelCipher.create("guest", cid, projectID, peer, own, f.nonce, this.nonce,
+            this.pqMode, this.pqSuite, this.pskEpoch, ck);
+        } catch {
+          zeroBytes(ck);
+          return this.end("crypto-error", true);
+        }
+        zeroBytes(ck);
+        // Immediately encrypt guest's bind frame under K_g2o(0)!
+        this.sendControl({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
+          sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, own, peer, f.nonce)) });
+      }
     } else if (f.t === "bind") {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
       const pin = await dbGet("pins", pinKey(ownerID));
@@ -1161,17 +1989,113 @@ class Channel {
       if (!pin || f.key !== pin.key || await accountID("ed25519", f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce)))
         return this.end("key-changed", true);
       this.bound = true;
+      if (this.isV4 && (!pin.pqMode || (pin.minV || 0) < 4)) {
+        pin.pqMode = this.pqMode; pin.pqSuite = this.pqSuite; pin.minV = 4;
+        await dbPut("pins", pinKey(ownerID), pin).catch(() => {});
+      }
     } else if (!this.bound) {
       if (f.t !== "error") return this.end("bad-frame", true);
+      // Pre-bind epoch-stale recovery: if a sibling tab advanced psks[ownerID], re-read and retry once cleanly!
+      if (this.isV4 && f.code === "epoch-stale" && !this.board._epochStaleRetried) {
+        const fresh = await pskGet(ownerID).catch(() => null);
+        if (fresh && fresh.epoch > this.pskEpoch) {
+          this.board._epochStaleRetried = true;
+          return this.end("epoch-stale-retry");
+        }
+      }
+      if (ALARM_CODES.has(f.code) || f.code === "epoch-stale" || f.code === "bad-epoch" || f.code === "crypto-error")
+        return this.end(f.code);
       return this.end(f.code === "version" ? "version" : "unproven");
     } else if (f.t === "pending" || f.t === "ready") {
-      this.state = f.t; this.phase = "up"; clearTimeout(this.timer); this.settle();
+      this.state = f.t; this.phase = "up"; clearTimeout(this.timer);
+      if (f.t === "ready") this.board._epochStaleRetried = false;
+      this.settle();
       this.board.update(); this.pump();
     } else if (f.t === "all" && typeof f.project_id === "string" && /^[0-9a-f]{32}$/.test(f.project_id)) {
       this.board.upgradeToAll(f.project_id, typeof f.owner_name === "string" && f.owner_name ? f.owner_name : this.board.owner);
+    } else if (f.t === "rekey") {
+      if (!this.isV4 || !this.v4) return this.end("bad-frame", true);
+      await this.handleRekey(f);
+    } else if (f.t === "ratchet_prepare") {
+      if (!this.isV4 || !this.v4) return this.end("bad-frame", true);
+      await this.handleRatchetPrepare(f);
+    } else if (f.t === "ratchet_commit") {
+      if (!this.isV4 || !this.v4) return this.end("bad-frame", true);
+      await this.handleRatchetCommit(f);
     } else if (f.t === "error" && f.id === undefined) this.end(f.code);
     else if (f.t === "res" || f.t === "cont") this.piece(f);
     else this.deliver(f.id, f);
+  }
+  async handleRekey(f) {
+    if (!Number.isSafeInteger(f.key_gen) || f.key_gen !== this.v4.recv.keyGen + 1) {
+      this.v4.poison();
+      return this.end("bad-ratchet", true);
+    }
+    try { await this.v4.recv.rekey(); }
+    catch { this.v4.poison(); return this.end("crypto-error"); }
+    // Echo rekey on outbound stream using Guest's OWN send.keyGen + 1, then rotate outbound TK_g2o.
+    this.sendControl(null, {
+      makeJson: () => JSON.stringify({ t: "rekey", key_gen: this.v4.send.keyGen + 1 }),
+      afterSend: async () => { if (this.v4) await this.v4.send.rekey(); },
+    });
+  }
+  async handleRatchetPrepare(f) {
+    if (this.pendingRatchet || !Number.isSafeInteger(f.epoch) || f.epoch !== this.v4.recv.epoch + 1 || f.reseed) {
+      this.v4.poison();
+      return this.end("bad-ratchet", true);
+    }
+    this.sendPaused = true;
+    const expectedEpoch = f.epoch - 1;
+    let adv;
+    try {
+      adv = await pskAdvanceEpoch(this.board.ownerID, device.id, expectedEpoch, null);
+    } catch {
+      this.sendPaused = false;
+      this.v4.poison();
+      return this.end("bad-ratchet", true);
+    }
+    const nextEp = adv.epoch;
+    const nextCKForSend = new Uint8Array(adv.nextCK);
+    let kConf = null;
+    try {
+      kConf = await v4DeriveConfirmKey(adv.nextCK, this.v4.channelID, nextEp);
+      const proofP = await v4ComputeRatchetProofP(kConf, this.v4.transcriptHash, nextEp);
+      const expectedProofO = await v4ComputeRatchetProofO(kConf, this.v4.transcriptHash, nextEp, proofP);
+      zeroBytes(kConf); kConf = null;
+      this.pendingRatchet = { epoch: nextEp, nextCK: adv.nextCK, expectedProofO };
+      this.sendControl({ t: "ratchet_ack", epoch: nextEp, proof: b64(proofP) }, {
+        afterSend: async () => {
+          try { if (this.v4) await this.v4.send.mixEpoch(nextEp, nextCKForSend); }
+          finally { zeroBytes(nextCKForSend); }
+        },
+      });
+    } catch {
+      zeroBytes(kConf); zeroBytes(nextCKForSend); zeroBytes(adv.nextCK);
+      this.pendingRatchet = null;
+      this.sendPaused = false;
+      this.v4.poison();
+      this.end("crypto-error");
+    }
+  }
+  async handleRatchetCommit(f) {
+    const pr = this.pendingRatchet;
+    if (!pr || !Number.isSafeInteger(f.epoch) || f.epoch !== pr.epoch || typeof f.proof !== "string") {
+      this.v4.poison();
+      return this.end("bad-ratchet", true);
+    }
+    let got;
+    try { got = unb64(f.proof); } catch { this.v4.poison(); return this.end("bad-ratchet", true); }
+    if (!ctEqual(got, pr.expectedProofO)) {
+      this.v4.poison();
+      return this.end("bad-ratchet", true);
+    }
+    this.pendingRatchet = null;
+    try { await this.v4.recv.mixEpoch(pr.epoch, pr.nextCK); }
+    catch { zeroBytes(pr.nextCK); this.v4.poison(); return this.end("crypto-error"); }
+    zeroBytes(pr.nextCK);
+    this.pskEpoch = pr.epoch;
+    this.sendPaused = false;
+    this.drainOut();
   }
   piece(f) {
     let p = this.parts.get(f.id);
@@ -1196,8 +2120,8 @@ class Channel {
     while (this.state && !this.over && this.wait.size < IN_FLIGHT && this.queue.length) {
       const q = this.queue.shift(), id = this.next++;
       this.wait.set(id, q);
-      this.out.push(...pieces({ ...q.f, id }, q.body));
-      this.flush();
+      this.dataOut.push(...pieces({ ...q.f, id }, q.body));
+      this.drainOut();
     }
   }
   request(method, path, body) {
@@ -1211,9 +2135,25 @@ class Channel {
   end(code, tell, rv) {
     if (this.over) return;
     this.over = true; this.code = code; clearTimeout(this.timer);
-    this.out = [];
+    this.ctrlOut = []; this.dataOut = []; this.sendPaused = false;
+    if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
+    if (this.pendingRatchet) { zeroBytes(this.pendingRatchet.nextCK); this.pendingRatchet = null; }
     if (tell && this.dc && this.dc.readyState === "open") {
-      try { this.dc.send(JSON.stringify({ t: "error", code, message: "" })); } catch {}
+      if (this.isV4 && this.v4) {
+        if (!this.v4.send.poisoned) {
+          const v4 = this.v4, dc = this.dc;
+          v4.send.seal(V4_FLAG_DATA, enc.encode(JSON.stringify({ t: "error", code, message: "" })))
+            .then(w => { try { if (dc.readyState === "open") dc.send(w); } catch {} })
+            .catch(() => {})
+            .finally(() => v4.poison());
+        } else {
+          this.v4.poison();
+        }
+      } else {
+        try { this.dc.send(JSON.stringify({ t: "error", code, message: "" })); } catch {}
+      }
+    } else if (this.v4) {
+      this.v4.poison();
     }
     if (this.call && !this.forgot) { calls.delete(this.call); sendSignal({ type: "bye", call: this.call, reason: "hangup" }); }
     setTimeout(() => this.pc && this.pc.close(), tell ? 300 : 0);
@@ -1315,9 +2255,20 @@ const SAY = {
   unproven: "The connection ended before @'s machine proved itself. Reconnect; if this keeps happening, someone may be tampering with the connection: tell @.",
   "owner-key": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
   "key-changed": "Stop: @'s key changed, or someone tampered with the connection. The board will not load. Tell @ (by phone or in person) before you do anything else.",
+  "pq-downgrade": "Stop: this connection tried to downgrade from post-quantum security (v4) to classical v3. The board will not load. Tell @ (by phone or in person) before you do anything else.",
+  "unsupported-pq": "Stop: @'s machine requested an unsupported post-quantum mode or suite. The board will not load. Update the loader or tell @ before continuing.",
+  "no-psk": "Stop: this device is pinned to post-quantum security for @, but its post-quantum root key is missing. Do not fall back to classical security; scan a fresh in-person QR from @ to re-pair.",
+  "epoch-stale": "This tab's post-quantum ratchet key is behind @'s machine. Reload or scan a fresh in-person QR from @.",
+  "epoch-stale-retry": "Refreshing post-quantum ratchet state from another tab…",
+  "bad-epoch": "This device's post-quantum ratchet state doesn't match @'s machine. Scan a fresh in-person QR from @ to re-seed.",
+  "bad-ratchet": "Post-quantum ratchet confirmation failed. Reconnect; if this keeps happening, scan a fresh in-person QR from @.",
+  "ratchet-timeout": "The post-quantum key checkpoint timed out. Reconnect.",
+  "crypto-error": "Post-quantum frame encryption or authentication failed. Reconnect; if this keeps happening, tell @.",
+  "pq-required": "Adding a post-quantum device requires an open post-quantum (v4) board connection.",
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
+const reseedGrace = new Map();
 let current = null, invites = [], accepted = {}, lastRefusedInvites = 0;
 
 // ---------------------------------------------------------------- the owner ceremony (top level)
@@ -1436,7 +2387,8 @@ function ownerCeremony(board, d) {
 
 // ---------------------------------------------------------------- one board sets up at a time
 const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
-  "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store"]);
+  "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store",
+  "epoch-stale-retry", "ratchet-timeout"]);
 const TRIES = 6;
 class Queue {
   constructor(base = 2000) { Object.assign(this, { base, list: [], busy: null, wait: 0, timer: null }); }
@@ -1739,8 +2691,15 @@ class Board {
   }
   gone(code, rv) {
     channelPool.remove(this.key);
-    this.boots = 0; this.code = code; this.rv = rv && code !== "network";
-    if (code === "idle") {
+    this.boots = 0;
+    // Replacing an accepted rendezvous invite during a v4 QR re-seed/upgrade emits a
+    // transient bye(removed) on the old call; never forget the board during an active v4 re-seed.
+    if (code === "removed" && (Date.now() < (reseedGrace.get(this.key) || 0) ||
+        qrPending.some(p => p.v === 4 && p.ownerID === this.ownerID && p.projectID === this.projectID && p.state !== "done"))) {
+      code = "reseed";
+    }
+    this.code = code; this.rv = rv && code !== "network";
+    if (code === "idle" || code === "reseed") {
       this.ch = null;
       this.frameDrop();
       this.html = null;
@@ -1771,7 +2730,7 @@ class Board {
   }
   stuck() { this.say(); renderBoards(); }
   say() {
-    const code = this.code, alarm = code === "owner-key" || code === "key-changed";
+    const code = this.code, alarm = ALARM_CODES.has(code);
     this.frameDrop(); this.html = null;
     this.status.textContent = "";
     this.el.classList.toggle("alarm", alarm);
@@ -1799,7 +2758,7 @@ class Board {
     if (up) return ch.state ? ["you", this.pin && this.pin.matched ? "waiting on " + this.owner : "compare the code"] : ["", "connecting"];
     if (this.hibernated) return ["", "idle"];
     if (queue.has(this)) return ["", "waiting"];
-    return this.code ? ["bad", this.code === "owner-key" || this.code === "key-changed" ? "stop" : "not connected"] : ["", ""];
+    return this.code ? ["bad", ALARM_CODES.has(this.code) ? "stop" : "not connected"] : ["", ""];
   }
 }
 function show(b) {
@@ -1845,11 +2804,22 @@ document.addEventListener("visibilitychange", () => document.visibilityState ===
 addEventListener("pageshow", e => e.persisted && checkBoards());
 addEventListener("online", checkBoards);
 
-async function pinOwner(seal) {
+async function pinOwner(seal, pq = null) {
   const old = await dbGet("pins", pinKey(seal.owner_id));
-  if (!old) return dbPut("pins", pinKey(seal.owner_id), { ownerID: seal.owner_id, ownerName: seal.owner_name, key: seal.owner_key, matched: true, at: new Date().toISOString() });
+  if (!old) {
+    const rec = { ownerID: seal.owner_id, ownerName: seal.owner_name, key: seal.owner_key, matched: true, at: new Date().toISOString() };
+    if (pq && pq.pqMode) Object.assign(rec, { pqMode: pq.pqMode, pqSuite: pq.pqSuite || V4_PQ_SUITE_PSK_V1, minV: pq.minV || 4, authTier: pq.authTier || "" });
+    return dbPut("pins", pinKey(seal.owner_id), rec);
+  }
   if (old.key !== seal.owner_key) { note(`The rendezvous handed out a different key for ${old.ownerName} than the one this device pinned. The pinned key stays; if ${old.ownerName} really changed it, see About.`, true); return old; }
-  if (!old.matched || old.ownerName !== seal.owner_name) { old.matched = true; old.ownerName = seal.owner_name; await dbPut("pins", pinKey(seal.owner_id), old); }
+  let dirty = false;
+  if (!old.matched || old.ownerName !== seal.owner_name) { old.matched = true; old.ownerName = seal.owner_name; dirty = true; }
+  if (pq && pq.pqMode && (old.pqMode !== pq.pqMode || old.pqSuite !== (pq.pqSuite || V4_PQ_SUITE_PSK_V1) || (old.minV || 0) < (pq.minV || 4) || (pq.authTier && old.authTier !== pq.authTier))) {
+    old.pqMode = pq.pqMode; old.pqSuite = pq.pqSuite || V4_PQ_SUITE_PSK_V1; old.minV = Math.max(old.minV || 0, pq.minV || 4);
+    if (pq.authTier) old.authTier = pq.authTier;
+    dirty = true;
+  }
+  if (dirty) await dbPut("pins", pinKey(seal.owner_id), old);
   return old;
 }
 function note(text, loud) { $("#note").textContent = text; $("#note").className = loud ? "loud" : "error"; $("#note").hidden = !text; }
@@ -1881,6 +2851,22 @@ async function renderCode() {
   const safari = SAFARI && !kept;
   for (const e of document.querySelectorAll("[data-safari]")) { e.textContent = safari ? SAFARI_HINT : ""; e.hidden = !safari; }
   $("#my-code").value = code;
+  if (device && activeVouch && $("#my-vouch")) {
+    const vSec = unb64(activeVouch.secret);
+    try {
+      const payload = packVouchQRV4({ alg: device.alg, key: device.key, secret: vSec, label: device.label });
+      const vouchURL = location.origin + location.pathname + "#" + payload;
+      $("#my-vouch").value = payload;
+      const vqr = $("#my-vouch-qr");
+      if (vqr) { try { vqr.innerHTML = qrSvg(vouchURL); } catch { try { vqr.innerHTML = qrSvg(payload); } catch { vqr.textContent = "QR too long"; } } }
+    } catch {} finally { zeroBytes(vSec); }
+  }
+}
+async function copyVouch() {
+  const el = $("#my-vouch");
+  if (!el || !el.value) return;
+  try { await navigator.clipboard.writeText(el.value); note("Copied post-quantum vouch payload. Paste it under Add a device on your known device."); }
+  catch { note("Copy it by hand from the post-quantum vouch box."); }
 }
 async function copyCode() {
   const code = $("#my-code").value;
@@ -1908,9 +2894,29 @@ async function showInvites() {
   await ensureCode();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
   const out = [];
+  const v4VouchHits = [];
+  let rotatedVouch = false;
   for (const inv of j.received || []) {
     if (inv.state !== "pending") continue;
     if (qrKeys.has(inv.owner_id + "/" + inv.project_id)) continue;
+    // First check v4 32-byte vouch invites (openInviteV4 with activeVouch / spentVouches).
+    let vHit = null;
+    if (activeVouch && activeVouch.secret) {
+      const s4 = await openInviteV4(unb64(activeVouch.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+      if (s4 && s4.via === "vouch") vHit = { seal: s4, secret: activeVouch.secret, active: true, spent: null };
+    }
+    if (!vHit) for (const sv of spentVouches) {
+      const s4 = await openInviteV4(unb64(sv.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
+      if (s4 && s4.via === "vouch") { vHit = { seal: s4, secret: sv.secret, active: false, spent: sv }; break; }
+    }
+    if (vHit) {
+      if (vHit.spent && vHit.spent.accepted.some(([o, p]) => o === inv.owner_id && p === inv.project_id)) continue;
+      const sameName = pins.find(p => p.ownerID !== inv.owner_id && p.ownerName && p.ownerName.toLowerCase() === vHit.seal.owner_name.toLowerCase());
+      v4VouchHits.push({ invite: inv, seal: vHit.seal, secret: vHit.secret, active: vHit.active, shared: false, spent: vHit.spent,
+        twice: false, requiresCompare: !!sameName, sameName: !!sameName, v4Vouch: true });
+      if (vHit.active) rotatedVouch = true;
+      continue;
+    }
     let hit = null;
     const s = await openInvite(unb64(activeCode.secret), inv.blob, session.id, inv.owner_id, inv.project_id);
     if (s) hit = { seal: s, secret: activeCode.secret, active: true, shared: activeCode.shared, spent: null };
@@ -1926,6 +2932,15 @@ async function showInvites() {
     out.push({ invite: inv, seal: hit.seal, secret: hit.secret, active: hit.active, shared: hit.shared, spent: hit.spent,
       twice, requiresCompare, sameName: !!sameName });
   }
+  if (rotatedVouch) {
+    await rotateVouchSecret();
+    for (const x of v4VouchHits) if (x.active) { x.active = false; x.spent = spentVouches[0]; }
+  }
+  for (const x of v4VouchHits) {
+    if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
+    else await autoAccept(x);
+  }
+  const pendingV4Vouches = v4VouchHits.filter(x => x.requiresCompare);
   // A code is spent when its first board arrives; two different boards on one code are flagged.
   const activeOnes = out.filter(x => x.active);
   const groups = new Map();
@@ -1959,8 +2974,12 @@ async function showInvites() {
   for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
   const auto = out.filter(x => x.seal.via === "vouch" && !x.shared && !x.twice && !x.sameName);
   for (const x of auto) await autoAccept(x);
-  invites = out.filter(x => !auto.includes(x));
+  invites = [...pendingV4Vouches, ...out.filter(x => !auto.includes(x))];
   renderBoards();
+}
+async function markVouchAccepted(secret, ownerID, projectID) {
+  const s = spentVouches.find(x => x.secret === secret);
+  if (s && !s.accepted.some(([o, p]) => o === ownerID && p === projectID)) { s.accepted.push([ownerID, projectID]); await dbPut("kv", "spentVouches", spentVouches); }
 }
 async function sendSpent(x) {
   try {
@@ -1974,8 +2993,17 @@ async function acceptInvite(x) {
     const old = await dbGet("pins", pinKey(x.invite.owner_id));
     if (old && old.key !== x.seal.owner_key) { note(say("key-changed", old.ownerName || x.seal.owner_name), true); return; }
     await rv("POST", "/v2/invites/accept", { owner_id: x.invite.owner_id, project_id: x.invite.project_id });
-    await pinOwner(x.seal);
-    await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    let pqPin = null;
+    if (x.v4Vouch) {
+      const sBytes = unb64(x.secret);
+      try {
+        await pskInstallVouchCK0(x.invite.owner_id, device.id, sBytes);
+        pqPin = { pqMode: V4_PQ_MODE_PSK, pqSuite: V4_PQ_SUITE_PSK_V1, minV: 4, authTier: "vouch" };
+      } finally { zeroBytes(sBytes); }
+    }
+    await pinOwner(x.seal, pqPin);
+    if (x.v4Vouch) await markVouchAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    else await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
     await rememberBoard(x);
     invites = invites.filter(i => i !== x);
     openBoard({ owner_id: x.invite.owner_id, project_id: x.invite.project_id, seal: x.seal, shared: x.shared, twice: x.twice });
@@ -1990,8 +3018,17 @@ async function declineInvite(x) {
 async function autoAccept(x) {
   try {
     await rv("POST", "/v2/invites/accept", { owner_id: x.invite.owner_id, project_id: x.invite.project_id });
-    await pinOwner(x.seal);
-    await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    let pqPin = null;
+    if (x.v4Vouch) {
+      const sBytes = unb64(x.secret);
+      try {
+        await pskInstallVouchCK0(x.invite.owner_id, device.id, sBytes);
+        pqPin = { pqMode: V4_PQ_MODE_PSK, pqSuite: V4_PQ_SUITE_PSK_V1, minV: 4, authTier: "vouch" };
+      } finally { zeroBytes(sBytes); }
+    }
+    await pinOwner(x.seal, pqPin);
+    if (x.v4Vouch) await markVouchAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
+    else await markAccepted(x.secret, x.invite.owner_id, x.invite.project_id);
     await rememberBoard(x);
     openBoard({ owner_id: x.invite.owner_id, project_id: x.invite.project_id, seal: x.seal, shared: x.shared, twice: x.twice });
   } catch (e) { note(say(e.code, x.seal.owner_name)); }
@@ -2023,16 +3060,19 @@ function qrCard(p) {
   // An in-person scan carried the owner's key and S from their screen to the camera, and
   // their laptop admits it without showing the 12 digits; the one-tap confirmation is the
   // proof. A copied link's owner approves by hand and both sides compare the digits.
+  const inPerson = p.mode === "qr" || p.mode === "reseed";
   return h("div", { className: "inv" + (p.warn ? " flag" : "") },
     h("div", { className: "bname" }, s.project_name),
-    h("div", { className: "bline" }, s.owner_name + (p.mode === "qr" ? " · you scanned this in person" : " · let you in")),
+    h("div", { className: "bline" }, s.owner_name + (inPerson ? " · you scanned this in person" : " · let you in")),
     p.warn ? h("div", { className: "flagline" }, p.warn) : null,
-    p.mode === "qr"
-      ? h("p", { className: "small hint" }, `You scanned this from ${s.owner_name}'s screen in person?`)
+    inPerson
+      ? h("p", { className: "small hint" }, p.mode === "reseed"
+        ? `Refresh post-quantum key from ${s.owner_name}'s screen in person?`
+        : `You scanned this from ${s.owner_name}'s screen in person?`)
       : h("div", { className: "cmp" }, h("p", { className: "small hint" }, `The owner let you in. Compare these digits with ${s.owner_name}:`),
         h("div", { className: "code" }, group(p.code12 || "", 4))),
     h("div", { className: "bacts" }, h("button", { className: "primary", onclick: () => qrAccept(p) },
-      p.mode === "qr" ? "Open board" : "Accept"), h("button", { onclick: () => qrForget(p) }, "Not now")));
+      p.mode === "reseed" ? "Refresh PQ key" : inPerson ? "Open board" : "Accept"), h("button", { onclick: () => qrForget(p) }, "Not now")));
 }
 function renderBoards() {
   if (!session) return;
@@ -2082,6 +3122,19 @@ function renderBoards() {
   const cur = current;
   $("#thisboard").hidden = !cur;
   $("#leaveIt").hidden = !cur;
+  const pqLine = $("#pq-status-line"), pqUp = $("#pq-upgrade-prompt");
+  if (pqLine && pqUp) {
+    if (cur) {
+      const meta = pskMeta.get(cur.ownerID) || null;
+      const isV4 = !!(meta || (cur.ch && cur.ch.isV4));
+      pqLine.textContent = isV4 ? pqTierLabel(meta) : "Legacy v3 connection";
+      pqLine.hidden = false;
+      pqUp.hidden = isV4;
+    } else {
+      pqLine.hidden = true;
+      pqUp.hidden = true;
+    }
+  }
   $("#invites-h").hidden = !(invites.length || hasQrCards);
   $("#invites").replaceChildren(...qrCardsFor(), ...invites.map(inviteCard));
   $("#homeCode").replaceChildren(codeCard());
@@ -2185,6 +3238,7 @@ async function home() {
   root.classList.add("in"); paneShown();
   $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
   await loadDevice();
+  await loadPskMeta();
   accepted = (await dbGet("kv", "acceptedBoards")) || {};
   await loadDirectory();
   await syncDirectory();
@@ -2222,13 +3276,29 @@ async function saveLabel() {
 }
 async function addDevice() {
   const out = $("#add-result");
-  let d; try { d = await decodeCode($("#add-code").value); } catch { return out.textContent = "That isn't a BB1 code, or it has a typo. Copy it again from the new device."; }
-  let key; try { key = await rv("GET", "/v2/accounts/" + d.guestID + "/key"); } catch (e) { return out.textContent = say(e.code); }
-  if (await accountID(key.alg, key.key) !== d.guestID) return out.textContent = "That key doesn't check out: don't add this device.";
-  const hash = await codeHash(d.secret);
+  const rawInput = $("#add-code").value.trim();
+  let pqVouch = null, d = null, key = null, hash = "";
+  try {
+    pqVouch = await parseVouchQRV4(rawInput);
+  } catch { pqVouch = null; }
+  if (pqVouch) {
+    try { key = await rv("GET", "/v2/accounts/" + pqVouch.deviceID + "/key"); } catch (e) { return out.textContent = say(e.code); }
+    if (key.alg !== pqVouch.alg || key.key !== pqVouch.key || await accountID(key.alg, key.key) !== pqVouch.deviceID)
+      return out.textContent = "That key doesn't check out: don't add this device.";
+    d = { guestID: pqVouch.deviceID, secret: pqVouch.secret, name: pqVouch.label || "device", pqVouch: true };
+    hash = pqVouch.codeHash;
+  } else {
+    try { d = await decodeCode(rawInput); } catch { return out.textContent = "That isn't a post-quantum vouch payload or BB1 code, or it has a typo. Copy it again from the new device."; }
+    try { key = await rv("GET", "/v2/accounts/" + d.guestID + "/key"); } catch (e) { return out.textContent = say(e.code); }
+    if (await accountID(key.alg, key.key) !== d.guestID) return out.textContent = "That key doesn't check out: don't add this device.";
+    hash = await codeHash(d.secret);
+  }
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
   if (!pins.length) return out.textContent = "Open one of your boards first: the new device is added over its connection.";
-  out.replaceChildren(`Add “${d.name}”, device ${shortID(d.guestID)}, to every owner's machine you have boards with? Only for a device of yours that shows this code.`);
+  const tierNote = d.pqVouch
+    ? " (post-quantum 256-bit vouch over encrypted v4 channel)"
+    : " (legacy classical-tier BB1 code — re-seed in person for full post-quantum security)";
+  out.replaceChildren(`Add “${d.name}”, device ${shortID(d.guestID)}${tierNote}, to every owner's machine you have boards with? Only for a device of yours that shows this code.`);
   const go = h("button", { className: "primary", onclick: async () => { await addConfirmed(d, key, hash, pins); } }, "Yes, add it");
   out.append(go);
 }
@@ -2238,19 +3308,24 @@ async function addConfirmed(d, key, hash, pins) {
   for (const pin of pins) {
     const b = [...boards.values()].find(x => x.ownerID === pin.ownerID && x.ch && x.ch.state === "ready" && !x.ch.over);
     if (!b) {
-      await dbPut("kv", "vouch:" + pin.ownerID, { ownerID: pin.ownerID, alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret), hash });
+      await dbPut("kv", "vouch:" + pin.ownerID, { ownerID: pin.ownerID, alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret), hash, pqVouch: !!d.pqVouch });
       out.append(h("p", {}, `… ${pin.ownerName}'s machine isn't reachable now. This device adds it there the next time you open ${pin.ownerName}'s board.`));
+      continue;
+    }
+    if (d.pqVouch && !b.ch.isV4) {
+      out.append(h("p", { className: "error" }, `${pin.ownerName}'s machine: ${say("pq-required", pin.ownerName)}`));
       continue;
     }
     const r = await b.ch.addDevice({ alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret) }, hash).catch(e => ({ t: "error", code: e.code }));
     out.append(h("p", { className: r.t === "device-added" ? "okline" : "error" }, r.t === "device-added"
-      ? `✓ ${pin.ownerName}'s machine: added.` : `${pin.ownerName}'s machine: ${say(r.code, pin.ownerName)}`));
+      ? `✓ ${pin.ownerName}'s machine: added${d.pqVouch ? " (post-quantum v4)" : ""}.` : `${pin.ownerName}'s machine: ${say(r.code, pin.ownerName)}`));
   }
   out.append(h("button", { className: "pill", onclick: () => { $("#add-code").value = ""; } }, "Done"));
 }
 async function retryVouches(b) {
   const v = await dbGet("kv", "vouch:" + b.ownerID);
   if (!v || !b.ch || b.ch.state !== "ready" || b.ch.over) return;
+  if (v.pqVouch && !b.ch.isV4) return;
   const r = await b.ch.addDevice({ alg: v.alg, key: v.key, label: v.label, secret: v.secret }, v.hash).catch(e => ({ t: "error", code: e.code }));
   if (r.t === "device-added") await dbDel("kv", "vouch:" + b.ownerID);
 }
@@ -2259,14 +3334,18 @@ async function about() {
     try { return [f, hex(await sha256(new Uint8Array(await (await fetch(f)).arrayBuffer())))]; } catch { return [f, "can't read"]; }
   }));
   $("#hashes").replaceChildren(...rows.map(([f, x]) => h("tr", {}, h("td", {}, f), h("td", { className: "mono" }, x))));
+  await loadPskMeta();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
   $("#ownersN").textContent = String(pins.length);
   $("#owners").replaceChildren(...(pins.length ? await Promise.all(pins.map(async p => {
     const typed = h("input", { placeholder: `type ${p.ownerName} to forget`, autocomplete: "off" });
-    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.ownerID)); about(); } }, "Forget this key");
+    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.ownerID)); await pskDelete(p.ownerID); about(); } }, "Forget this key");
     typed.oninput = () => forget.disabled = typed.value !== p.ownerName;
+    const meta = pskMeta.get(p.ownerID) || null;
+    const pqText = meta ? `${pqTierLabel(meta)} (epoch ${meta.epoch})` : "Legacy v3 — upgrade to post-quantum security (scan a fresh in-person QR)";
     return h("li", {}, h("b", {}, p.ownerName), " ", h("span", { className: "fp" }, await ownerFingerprint(p.key)),
-      p.matched ? " (codes compared)" : " (codes not compared yet)", h("div", { className: "forget" }, typed, forget));
+      p.matched ? " (codes compared)" : " (codes not compared yet)", " · ", h("span", { className: "hint" }, pqText),
+      h("div", { className: "forget" }, typed, forget));
   })) : [h("li", { className: "hint" }, "None yet.")]));
 }
 async function ownersCount() { $("#ownersN").textContent = String((await dbAll("pins").catch(() => [])).filter(p => p.ownerID).length); }
@@ -2493,6 +3572,7 @@ async function start() {
   paneShown();
   $("#label").onchange = saveLabel;
   $("#copy").onclick = copyCode;
+  if ($("#copy-vouch")) $("#copy-vouch").onclick = copyVouch;
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
   $("#owners-panel").ontoggle = () => $("#owners-panel").open && about();

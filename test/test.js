@@ -193,6 +193,158 @@
       eq("allowed refuses /api/plane", allowed("demo", "GET", "/api/plane") || allowed("demo", "POST", "/api/plane/drafts/abc/approve"), false);
     }
 
+    // Unified FSR-v4 Mode 1 KAT parity (matches link/proto/testdata/unified-fsr-v4-kat.json byte-for-byte).
+    {
+      const utf8Dec = new TextDecoder();
+      const unhex = s => Uint8Array.from(s.match(/../g), x => parseInt(x, 16));
+      const S4 = unhex("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f");
+      const S4New = unhex("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf");
+      const S4Vouch = unhex("505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f");
+      const cid = v4ChannelID(ownerID, guestID);
+      eq("v4: channel_id", cid, ownerID + "\n" + guestID);
+      eq("v4: lp16(channel_id)", hex(lp16(enc.encode(cid))), "004133363761663734336263346137666461306334316162333238646532643066380a3761636265643038353334373237323436616565653531623933366166636333");
+
+      // v4 QR fragments (0x11, 0x12, 0x13) and 32-byte vouch QR (0x14).
+      const qr11 = parseFragmentInvite("#EQARIjNEVWZ3iJmqu8zd7v8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uL4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29c");
+      const qr12 = parseFragmentInvite("#EgARIjNEVWZ3iJmqu8zd7v8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uL4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29c");
+      const qr13 = parseFragmentInvite("#EwARIjNEVWZ3iJmqu8zd7v-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v4qI4910CfGV_VLbLTy6XXLKZwm_HZQSG_N0iAG0D29c");
+      eq("v4: 0x11 in-person QR parses", [qr11.v, qr11.type, qr11.projectID, hex(unb64(qr11.secret)), qr11.ownerKey].join("|"),
+        [4, "qr", PROJECT, hex(S4), OWNER].join("|"));
+      eq("v4: 0x12 link QR parses", [qr12.v, qr12.type, qr12.projectID, hex(unb64(qr12.secret)), qr12.ownerKey].join("|"),
+        [4, "link", PROJECT, hex(S4), OWNER].join("|"));
+      eq("v4: 0x13 reseed QR parses", [qr13.v, qr13.type, qr13.projectID, hex(unb64(qr13.secret)), qr13.ownerKey].join("|"),
+        [4, "reseed", PROJECT, hex(S4New), OWNER].join("|"));
+      const vouchPayload = packVouchQRV4({ alg: "ed25519", key: GUEST, secret: S4Vouch, label: "Tablet" });
+      eq("v4: 0x14 vouch QR packs to KAT", vouchPayload, "FAFQUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub4E5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOUBlRhYmxldA");
+      const vouchParsed = await parseVouchQRV4("https://loader.bashboard.org/#" + vouchPayload);
+      eq("v4: 0x14 vouch QR parses back", [vouchParsed.alg, vouchParsed.key, vouchParsed.deviceID, hex(vouchParsed.secret), vouchParsed.label].join("|"),
+        ["ed25519", GUEST, guestID, hex(S4Vouch), "Tablet"].join("|"));
+      const vouchFrag = parseFragmentInvite("#" + vouchPayload);
+      eq("v4: 0x14 fragment detected as vouch", vouchFrag.v === 4 && vouchFrag.type === "vouch" && vouchFrag.tag === 0x14, true);
+
+      // Root derivations from S.
+      eq("v4: invite_id", await v4InviteID(S4), "f9ca3d770bf449dd422d1f37d0d2b49c");
+      eq("v4: K_claim", hex(await v4DeriveClaimKey(S4)), "dbd6a9f6e0db8305504bf4645db90bd2a3ade1c570becf6e7ea451abba3ac3d9");
+      eq("v4: K_invite_seal", hex(await v4DeriveInviteSealKey(S4)), "64f3cceffc044cc03436d957602631f7506c44c3d7b3aa799882ce4ede567cca");
+      const ck0 = await v4DeriveCK0(S4, cid);
+      eq("v4: CK_0", hex(ck0), "08bb83c2ab0522830ee51c90e5c0431fea1dd3992e27780151c4cc2b34ea1aaf");
+
+      // v4 invite seal roundtrip & tamper rejection.
+      const v4Blob = await sealInviteV4(S4, { guestID, ownerID, ownerKey: OWNER, ownerName: "David", projectID: PROJECT, projectName: "Kitchen", nonce: b64(inviteNonce), via: "qr" }, gcmNonce);
+      const v4Open = await openInviteV4(S4, v4Blob, guestID, ownerID, PROJECT);
+      eq("v4: invite seal opens", v4Open && v4Open.v === 4 && v4Open.via === "qr" && v4Open.project_name === "Kitchen", true);
+      eq("v4: invite seal rejects wrong secret", await openInviteV4(S4New, v4Blob, guestID, ownerID, PROJECT), null);
+
+      // Transcript hash & Channel roots (epoch 0, gen 0).
+      const th = await v4TranscriptHash(cid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0);
+      eq("v4: transcript_hash", hex(th), "811adcb91b0230292b94a7c894cd4440cc123623d53e1cfe0df13aaedf7cca5d");
+      const roots = await v4DeriveChannelRoots(ck0, th);
+      eq("v4: PRK_ch", hex(roots.prk), "2f353d2974c8e1c12c3c751d1a27393d29ae603a821832ee6879b6f07d9c47c1");
+      eq("v4: TK_o2g(0)", hex(roots.tkO2G), "ad535169e82bad486591f5444fcb2124fab941d978196da9f3c04bccbae7e227");
+      eq("v4: TK_g2o(0)", hex(roots.tkG2O), "5d8ac154c19592e06bf27d4b94679c7fd3091bcbcd821b96c10148aef0f9ec28");
+      eq("v4: K_o2g(0)", hex(roots.kO2G), "67436c2de229ca3791fd2366e37965be14198f9afd8918fa5e441b11e2211875");
+      eq("v4: K_g2o(0)", hex(roots.kG2O), "fb8f16547738f2a301cc42061506f9ff6073f36f4c6a19b4e0bccdbd5938e3f7");
+
+      // Owner <-> Guest cipher KAT wire frames (epoch 0, gen 0).
+      const ownerCh = await V4ChannelCipher.create("owner", cid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, ck0);
+      const guestCh = await V4ChannelCipher.create("guest", cid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, ck0);
+      const wO2G0 = await ownerCh.send.seal(0, enc.encode('{"t":"bind","key":"' + OWNER + '"}'));
+      const wO2G1 = await ownerCh.send.seal(0, enc.encode('{"t":"ready","device":"' + shortID(guestID) + '"}'));
+      const wG2O0 = await guestCh.send.seal(0, enc.encode('{"t":"bind","id":"' + guestID + '","label":"Phone"}'));
+      eq("v4: wire o2g seq0 matches KAT", hex(wO2G0), "0400000000000000000000000000498ce2e347e5eed078cfdc2c36ff8f028acb8ae75374ad0cd49d2439a688861d6281de8dab4fd4093e7508b53b18075552d747bfd9245d51615a42dfe7d67dfb7bacff422adb2ccd9cc93bc942b2ae3912");
+      eq("v4: wire o2g seq1 matches KAT", hex(wO2G1), "0400000000000000000000000001c77e329ce86716ab762e7fe296889a9d154a9111fb285736027a31aaf30d914005b6436f1c21d454f85d20dd3a4b49e65838b9d4cee7021fbb");
+      eq("v4: wire g2o seq0 matches KAT", hex(wG2O0), "0400000000000000000000000000b0ae4f17db2b1b752c67c58d99476c50373b1429f9f2d143896025730621753eef15477eae1c61a51588702aedd7bbac6a8ddab53133bd2200d7bb3fec24d12b11cfb70e97a81cc247c8acbffbe0c3bd9a99e19e");
+      eq("v4: guest decrypts o2g seq0", utf8Dec.decode((await guestCh.recv.open(wO2G0)).plaintext), '{"t":"bind","key":"' + OWNER + '"}');
+      eq("v4: guest decrypts o2g seq1", utf8Dec.decode((await guestCh.recv.open(wO2G1)).plaintext), '{"t":"ready","device":"' + shortID(guestID) + '"}');
+      eq("v4: owner decrypts g2o seq0", utf8Dec.decode((await ownerCh.recv.open(wG2O0)).plaintext), '{"t":"bind","id":"' + guestID + '","label":"Phone"}');
+
+      // Layer A RAM-only traffic rekey (gen 0 -> gen 1).
+      await ownerCh.send.rekey(); await guestCh.recv.rekey();
+      await guestCh.send.rekey(); await ownerCh.recv.rekey();
+      eq("v4: Layer A TK_o2g(1)", hex(ownerCh.send.tk), "2c969d2f9fdfa8d612019b32f74d9e60da9304869bc6b029cd77812abf61e7af");
+      eq("v4: Layer A K_o2g(1)", hex(ownerCh.send.keyBytes), "3da61bf945fdcd2bddb7d98c19c1589a533b64968e5dd0fc15ca470e35637027");
+      eq("v4: Layer A TK_g2o(1)", hex(guestCh.send.tk), "f7441aa2bd3b79be40aab7b30bbb390aee84d404c9e6af558eda57067eb38191");
+      eq("v4: Layer A K_g2o(1)", hex(guestCh.send.keyBytes), "c42209e4f11d3c020c80dc2da1428cf009b5d586f912970499241d8150d8e58a");
+      const wO2GGen1 = await ownerCh.send.seal(0, enc.encode('{"t":"res","id":1,"status":200}'));
+      eq("v4: Layer A wire gen1 seq0 matches KAT", hex(wO2GGen1), "0400000000010000000000000000a7ec6f43a0fae9449233b57145700153fddb11de19164b3126c2d064c830edb853c480e1362a1601430686186cf535");
+      eq("v4: Layer A guest decrypts gen1 seq0", utf8Dec.decode((await guestCh.recv.open(wO2GGen1)).plaintext), '{"t":"res","id":1,"status":200}');
+
+      // Layer B persistent checkpoint (epoch 0 -> epoch 1) + Seam 3 implicit commit promotion (Finding F5 safe).
+      const ck1 = await v4DeriveNextEpochCK(ck0, cid, 1);
+      const kConf1 = await v4DeriveConfirmKey(ck1, cid, 1);
+      const proofP1 = await v4ComputeRatchetProofP(kConf1, th, 1);
+      const proofO1 = await v4ComputeRatchetProofO(kConf1, th, 1, proofP1);
+      eq("v4: Layer B CK_1", hex(ck1), "fe272ef33cabee9c74982766f2c832c60b7a18d69bd306633ee9b141a0feaf09");
+      eq("v4: Layer B K_confirm_1", hex(kConf1), "9d61b13cd63b1912de2eb97fa8c5108a092c5ad1a97bcb8b313f21e37fb00b97");
+      eq("v4: Layer B proof_P_1", hex(proofP1), "2cb63546d60cd9f073dfc6cd98c6ab5db6e9c532fe75efd64f68150a73deac0f");
+      eq("v4: Layer B proof_O_1", hex(proofO1), "45c5ea3f60da6299046ecc3585f7292f4c49187b0ce1c26c2279895befd4272b");
+      await ownerCh.send.mixEpoch(1, ck1);
+      await guestCh.send.mixEpoch(1, ck1);
+      eq("v4: Layer B TK_o2g(2)", hex(ownerCh.send.tk), "832f0b16a81471e4ab0807775c268d2d0a52673df93cbb5697994981b68dad1e");
+      eq("v4: Layer B K_o2g(2)", hex(ownerCh.send.keyBytes), "3096d037c880ce18b22798a126853c937e81c6360bc61fd4d6e17b7ac44d7acd");
+      eq("v4: Layer B TK_g2o(2)", hex(guestCh.send.tk), "57c7a745ab26f03492165b3d1aa29bcc0782b44627f407e4919981b262275052");
+      eq("v4: Layer B K_g2o(2)", hex(guestCh.send.keyBytes), "e9866754dc5290d4c9084c209633bd54fdf8ea41ddbf23e94d4674e425ddbac0");
+      const wO2GEp1 = await ownerCh.send.seal(0, enc.encode('{"t":"res","id":2,"status":200}'));
+      eq("v4: Layer B wire epoch1 gen2 seq0 matches KAT", hex(wO2GEp1), "0400000000020000000000000000869a0369004b4ead4a6933015ae2caae5835dcd4cbb28241a5ba289f73e01900cd8a66fbe61f9276f0328a5a5b08e0");
+
+      // Seam 3 implicit commit: tampered candidate MUST fail without mutating guestCh.recv; valid candidate promotes cleanly!
+      const badEp1 = new Uint8Array(wO2GEp1); badEp1[badEp1.length - 1] ^= 0xff;
+      const candBad = await guestCh.recv.cloneAndMixEpoch(1, ck1);
+      let badCandFailed = false;
+      try { await candBad.open(badEp1); } catch { badCandFailed = true; candBad.poison(); }
+      eq("v4: Seam 3 tampered implicit commit fails without mutating recv", badCandFailed && guestCh.recv.epoch === 0 && !guestCh.recv.poisoned, true);
+      const candGood = await guestCh.recv.cloneAndMixEpoch(1, ck1);
+      const openedEp1 = await candGood.open(wO2GEp1);
+      eq("v4: Seam 3 valid implicit commit decrypts and promotes", utf8Dec.decode(openedEp1.plaintext) === '{"t":"res","id":2,"status":200}' && candGood.epoch === 1 && candGood.keyGen === 2 && candGood.seqNo === 1, true);
+
+      // Layer B QR re-seed (epoch 1 -> epoch 2 with S_new).
+      const ck2 = await v4DeriveReseedCK(ck1, S4New, cid, 2);
+      const kConf2 = await v4DeriveConfirmKey(ck2, cid, 2);
+      const proofP2 = await v4ComputeRatchetProofP(kConf2, th, 2);
+      const proofO2 = await v4ComputeRatchetProofO(kConf2, th, 2, proofP2);
+      eq("v4: QR re-seed CK_2", hex(ck2), "5764deb1c3bdd194cf8f51f58d2a682f053f1bdb57e3e6f7452d7c8fa7ff582b");
+      eq("v4: QR re-seed K_confirm_2", hex(kConf2), "2befbfeb51323ff6c574945181a4cadd5077c5de81bf591e56d5691ee388dcb4");
+      eq("v4: QR re-seed proof_P_2", hex(proofP2), "f5f67fdea6f00470bda3c8d58032179c57902d6e9969125f63f01f001a634d3b");
+      eq("v4: QR re-seed proof_O_2", hex(proofO2), "3816a7df90443b7f1e1ec8c7b826bcdd938760df47e1508dd47c53b32986fcb8");
+
+      // Finding F2: counter overflow & poison-on-error zeroizes keys permanently.
+      const f2Ch = await V4ChannelCipher.create("guest", cid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, ck0);
+      f2Ch.send.seqNo = V4_SEQ_LIMIT;
+      let f2Overflow = false;
+      try { await f2Ch.send.seal(0, enc.encode("x")); } catch { f2Overflow = true; }
+      eq("v4: Finding F2 seq_no overflow poisons and zeroizes", f2Overflow && f2Ch.send.poisoned && f2Ch.send.tk.every(x => x === 0) && f2Ch.send.keyBytes.every(x => x === 0), true);
+      let f2ReplayFailed = false;
+      try { await f2Ch.recv.open(wO2G1); } catch { f2ReplayFailed = true; } // expected seq 0, got seq 1
+      eq("v4: out-of-order frame poisons recv immediately", f2ReplayFailed && f2Ch.recv.poisoned && f2Ch.recv.tk.every(x => x === 0), true);
+
+      // Fail-closed Seam 1 hello validation & alarm classification.
+      eq("v4: Seam 1 valid hello accepted", v4ValidateHello(4, "psk", "psk-v1", ""), true);
+      eq("v4: Seam 1 refuses v3, unknown mode/suite, unexpected auth_mode",
+        [v4ValidateHello(3, "psk", "psk-v1", ""), v4ValidateHello(4, "kem", "fhqc5-aes-v1", ""),
+         v4ValidateHello(4, "psk", "psk-v2", ""), v4ValidateHello(4, "psk", "psk-v1", "sas")].every(v => !v), true);
+      eq("v4: loud alarm codes include pq-downgrade, unsupported-pq, no-psk",
+        ALARM_CODES.has("pq-downgrade") && ALARM_CODES.has("unsupported-pq") && ALARM_CODES.has("no-psk"), true);
+
+      // Multi-tab IndexedDB v2 CAS store: install, advance, stale CAS abort, reseed, idempotent vouch, cleanup.
+      const testOwner = "deadbeefdeadbeefdeadbeefdeadbeef";
+      await pskDelete(testOwner);
+      const r0 = await pskInstallOrReseed(testOwner, guestID, S4, "qr");
+      eq("v4 IDB CAS: fresh install epoch 0", r0.epoch === 0 && !r0.reseeded, true);
+      const adv1 = await pskAdvanceEpoch(testOwner, guestID, 0);
+      eq("v4 IDB CAS: advance 0 -> 1", adv1.epoch === 1, true);
+      let staleFailed = false;
+      try { await pskPutCAS(testOwner, 0, { ownerID: testOwner, deviceID: guestID, epoch: 0, ck: b64(ck0) }); }
+      catch { staleFailed = true; }
+      const afterStale = await pskGet(testOwner);
+      eq("v4 IDB CAS: stale epoch 0 write aborted without clobbering epoch 1", staleFailed && afterStale && afterStale.epoch === 1, true);
+      const r2 = await pskInstallOrReseed(testOwner, guestID, S4New, "reseed");
+      eq("v4 IDB CAS: reseed advances 1 -> 2 (never overwrites with epoch 0)", r2.epoch === 2 && r2.reseeded && r2.authTier === "reseed", true);
+      const vRes = await pskInstallVouchCK0(testOwner, guestID, S4Vouch);
+      eq("v4 IDB CAS: idempotent vouch does not clobber existing PSK", vRes.existed && vRes.epoch === 2, true);
+      await pskDelete(testOwner);
+      ownerCh.poison(); guestCh.poison();
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);
