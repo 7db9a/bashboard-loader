@@ -1509,8 +1509,8 @@ async function qrAccept(p, inv0, seal0) {
     qrPending = qrPending.filter(x => x !== p);
     await saveQrInvites();
     const key = inv.owner_id + "/" + inv.project_id;
-    if (p.v === 4) reseedGrace.set(key, Date.now() + 5000);
     const existing = boards.get(key);
+    if (p.v === 4 && (reseeded || p.mode === "reseed" || existing)) reseedGrace.set(key, Date.now() + 5000);
     if (p.v === 4 && existing && existing.ch && !existing.ch.over) {
       // Reconnect this board cleanly so the host promotes pending CK_{e+1} (or starts v4);
       // active channels on OTHER boards of the same owner keep running uninterrupted.
@@ -2008,7 +2008,7 @@ class Channel {
       return this.end(f.code === "version" ? "version" : "unproven");
     } else if (f.t === "pending" || f.t === "ready") {
       this.state = f.t; this.phase = "up"; clearTimeout(this.timer);
-      if (f.t === "ready") this.board._epochStaleRetried = false;
+      if (f.t === "ready") { this.board._epochStaleRetried = false; reseedGrace.delete(this.board.key); }
       this.settle();
       this.board.update(); this.pump();
     } else if (f.t === "all" && typeof f.project_id === "string" && /^[0-9a-f]{32}$/.test(f.project_id)) {
@@ -2049,9 +2049,16 @@ class Channel {
     let adv;
     try {
       adv = await pskAdvanceEpoch(this.board.ownerID, device.id, expectedEpoch, null);
-    } catch {
+    } catch (e) {
       this.sendPaused = false;
       this.v4.poison();
+      if (e && e.code === "epoch-mismatch" && !this.board._epochStaleRetried) {
+        const cur = await pskGet(this.board.ownerID).catch(() => null);
+        if (cur && cur.epoch > expectedEpoch) {
+          this.board._epochStaleRetried = true;
+          return this.end("epoch-stale-retry");
+        }
+      }
       return this.end("bad-ratchet", true);
     }
     const nextEp = adv.epoch;
@@ -2140,7 +2147,7 @@ class Channel {
     if (this.pendingRatchet) { zeroBytes(this.pendingRatchet.nextCK); this.pendingRatchet = null; }
     if (tell && this.dc && this.dc.readyState === "open") {
       if (this.isV4 && this.v4) {
-        if (!this.v4.send.poisoned) {
+        if (!this.sending && !this.v4.send.poisoned) {
           const v4 = this.v4, dc = this.dc;
           v4.send.seal(V4_FLAG_DATA, enc.encode(JSON.stringify({ t: "error", code, message: "" })))
             .then(w => { try { if (dc.readyState === "open") dc.send(w); } catch {} })
@@ -2709,7 +2716,8 @@ class Board {
       notifyPlane();
       return;
     }
-    if (code === "removed" || code === "device-removed" || code === "upgraded") return this.forget();
+    if (code === "removed" || code === "device-removed") return this.forget(true);
+    if (code === "upgraded") return this.forget(false);
     if (this.closed) return this.frameDrop();
     if (code === "owner-refused" && Date.now() - lastRefusedInvites > 15000) {
       lastRefusedInvites = Date.now();
@@ -2740,10 +2748,18 @@ class Board {
       h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
     if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
   }
-  async forget() {
+  async forget(removed = false) {
+    const ownerID = this.ownerID;
     delete accepted[this.key];
     try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
     this.close();
+    if (removed) {
+      const hasOther = Object.keys(accepted).some(k => k.startsWith(ownerID + "/"))
+        || [...boards.values()].some(b => b.ownerID === ownerID);
+      if (!hasOther) {
+        try { await pskDelete(ownerID); } catch {}
+      }
+    }
     await syncDirectory();
   }
   close() {
@@ -2889,7 +2905,7 @@ async function showInvites() {
   const qrKeys = await qrHandleReceived(j.received || []);
   const acceptedNow = (j.received || []).filter(i => i.state === "accepted");
   let changed = false;
-  for (const k of Object.keys(accepted)) if (!accepted[k]?.all && !acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
+  for (const k of Object.keys(accepted)) if (!accepted[k]?.all && !qrKeys.has(k) && !acceptedNow.some(i => i.owner_id + "/" + i.project_id === k)) { delete accepted[k]; changed = true; }
   if (changed) { await dbPut("kv", "acceptedBoards", accepted); await syncDirectory(); }
   await ensureCode();
   const pins = (await dbAll("pins")).filter(p => p.ownerID);
@@ -3306,7 +3322,8 @@ async function addConfirmed(d, key, hash, pins) {
   const out = $("#add-result");
   out.replaceChildren();
   for (const pin of pins) {
-    const b = [...boards.values()].find(x => x.ownerID === pin.ownerID && x.ch && x.ch.state === "ready" && !x.ch.over);
+    const readyForOwner = [...boards.values()].filter(x => x.ownerID === pin.ownerID && x.ch && x.ch.state === "ready" && !x.ch.over);
+    const b = readyForOwner.find(x => !x.all) || readyForOwner[0];
     if (!b) {
       await dbPut("kv", "vouch:" + pin.ownerID, { ownerID: pin.ownerID, alg: key.alg, key: key.key, label: d.name, secret: b64(d.secret), hash, pqVouch: !!d.pqVouch });
       out.append(h("p", {}, `… ${pin.ownerName}'s machine isn't reachable now. This device adds it there the next time you open ${pin.ownerName}'s board.`));

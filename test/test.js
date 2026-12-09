@@ -342,6 +342,119 @@
       const vRes = await pskInstallVouchCK0(testOwner, guestID, S4Vouch);
       eq("v4 IDB CAS: idempotent vouch does not clobber existing PSK", vRes.existed && vRes.epoch === 2, true);
       await pskDelete(testOwner);
+
+      // Channel-level Layer B checkpoint, interrupted-checkpoint (F5 + Seam 3 implicit commit),
+      // sibling-tab epoch-mismatch -> epoch-stale-retry, and concurrent-sending end() poison tests.
+      const savedDev = device;
+      device = { id: guestID, alg: "ed25519", key: GUEST, label: "Test" };
+      try {
+        const chOwner = "cafebabecafebabecafebabecafebabe";
+        const chCid = v4ChannelID(chOwner, guestID);
+        await pskDelete(chOwner);
+        await pskInstallOrReseed(chOwner, guestID, S4, "qr");
+        const chCk0 = await v4DeriveCK0(S4, chCid);
+        const chTh = await v4TranscriptHash(chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0);
+        const makeFakeDC = () => ({ readyState: "open", bufferedAmount: 0, sent: [], send(w) { this.sent.push(new Uint8Array(w)); }, close() { this.readyState = "closed"; } });
+        const waitSent = async (dc, n) => { for (let i = 0; i < 100 && dc.sent.length < n; i++) await new Promise(r => setTimeout(r, 10)); };
+
+        // 1) Full Layer B ratchet_prepare -> ratchet_ack -> sendPaused queue -> ratchet_commit -> flush.
+        const ownerB = await V4ChannelCipher.create("owner", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, chCk0);
+        const guestB = await V4ChannelCipher.create("guest", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, chCk0);
+        const fakeBoard = { ownerID: chOwner, projectID: PROJECT, _epochStaleRetried: false, gone() {}, update() {} };
+        const ch = new Channel(fakeBoard);
+        ch.dc = makeFakeDC(); ch.isV4 = true; ch.bound = true; ch.state = "ready"; ch.pskEpoch = 0; ch.v4 = guestB;
+        const prep1 = await ownerB.send.seal(0, enc.encode(JSON.stringify({ t: "ratchet_prepare", epoch: 1 })));
+        await ch.frame(prep1);
+        await waitSent(ch.dc, 1);
+        const ack1Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[0])).plaintext));
+        const chCk1 = await v4DeriveNextEpochCK(chCk0, chCid, 1);
+        const chKConf1 = await v4DeriveConfirmKey(chCk1, chCid, 1);
+        const chProofP1 = await v4ComputeRatchetProofP(chKConf1, chTh, 1);
+        const chProofO1 = await v4ComputeRatchetProofO(chKConf1, chCid === cid ? th : chTh, 1, chProofP1);
+        eq("v4 Channel Layer B: ratchet_ack carries valid proof_P and pauses outbound",
+          ack1Obj.t === "ratchet_ack" && ack1Obj.epoch === 1 && ack1Obj.proof === b64(chProofP1) && ch.sendPaused === true, true);
+        // Queue outbound request while sendPaused === true; must NOT emit before ratchet_commit.
+        const req1P = ch.request("GET", "/api/p/demo/state");
+        await new Promise(r => setTimeout(r, 20));
+        eq("v4 Channel Layer B: outbound req held while sendPaused", ch.dc.sent.length === 1, true);
+        const commit1 = await ownerB.send.seal(0, enc.encode(JSON.stringify({ t: "ratchet_commit", epoch: 1, proof: b64(chProofO1) })));
+        await ownerB.send.mixEpoch(1, chCk1);
+        await ownerB.recv.mixEpoch(1, chCk1);
+        await ch.frame(commit1);
+        await waitSent(ch.dc, 2);
+        const req1Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[1])).plaintext));
+        eq("v4 Channel Layer B: ratchet_commit unpauses and flushes req under (epoch 1, gen 1, seq 0)",
+          req1Obj.t === "req" && req1Obj.path === "/api/p/demo/state" && ch.sendPaused === false && ch.pskEpoch === 1, true);
+
+        // 2a) Finding F5 negative check (fresh channel): tampered (e+1, g+1, seq=0) frame fails closed
+        // (poisons cipher) WITHOUT clearing pendingRatchet or mutating recv.epoch!
+        const ownerF5 = await V4ChannelCipher.create("owner", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 1, chCk1);
+        const guestF5 = await V4ChannelCipher.create("guest", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 1, chCk1);
+        const chF5 = new Channel({ ownerID: chOwner, projectID: PROJECT, _epochStaleRetried: false, gone() {}, update() {} });
+        chF5.dc = makeFakeDC(); chF5.isV4 = true; chF5.bound = true; chF5.state = "ready"; chF5.pskEpoch = 1; chF5.v4 = guestF5;
+        const chCk2 = await v4DeriveNextEpochCK(chCk1, chCid, 2);
+        chF5.pendingRatchet = { epoch: 2, nextCK: new Uint8Array(chCk2), expectedProofO: new Uint8Array(32) };
+        await ownerF5.send.mixEpoch(2, chCk2);
+        const f5Wire = await ownerF5.send.seal(0, enc.encode(JSON.stringify({ t: "res", id: 99, status: 200, body: "{}" })));
+        const badF5Wire = new Uint8Array(f5Wire); badF5Wire[badF5Wire.length - 1] ^= 0xff;
+        let badImplThrew = false;
+        try { await chF5.decryptV4Inbound(badF5Wire); } catch { badImplThrew = true; }
+        eq("v4 Channel F5: tampered implicit-commit frame fails closed without clearing pendingRatchet or mutating epoch",
+          badImplThrew && chF5.pendingRatchet !== null && chF5.v4.recv.epoch === 1 && chF5.v4.recv.poisoned === true, true);
+        chF5.end("closed");
+        ownerF5.poison();
+
+        // 2b) Interrupted checkpoint (dropped ratchet_commit): valid authenticated (e+1, g+1, seq=0) frame
+        // promotes implicitly via Channel.decryptV4Inbound(), unpauses, resolves req1P, and flushes queued req2!
+        const prep2 = await ownerB.send.seal(0, enc.encode(JSON.stringify({ t: "ratchet_prepare", epoch: 2 })));
+        await ch.frame(prep2);
+        await waitSent(ch.dc, 3);
+        const ack2Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[2])).plaintext));
+        const chKConf2 = await v4DeriveConfirmKey(chCk2, chCid, 2);
+        const chProofP2 = await v4ComputeRatchetProofP(chKConf2, chTh, 2);
+        eq("v4 Channel Seam 3: epoch 2 ratchet_ack valid and paused",
+          ack2Obj.t === "ratchet_ack" && ack2Obj.epoch === 2 && ack2Obj.proof === b64(chProofP2) && ch.sendPaused === true, true);
+        // Queue another outbound req while paused.
+        const req2P = ch.request("GET", "/api/p/demo/notes");
+        await new Promise(r => setTimeout(r, 20));
+        eq("v4 Channel Seam 3: second req held while paused", ch.dc.sent.length === 3, true);
+        // Drop ratchet_commit! Owner mixes epoch 2 and sends res for req1 directly under (epoch 2, gen 2, seq 0).
+        await ownerB.send.mixEpoch(2, chCk2);
+        await ownerB.recv.mixEpoch(2, chCk2);
+        const res1Wire = await ownerB.send.seal(0, enc.encode(JSON.stringify({ t: "res", id: req1Obj.id, status: 200, type: "application/json", body: '{"ok":true}' })));
+        await ch.frame(res1Wire);
+        const res1 = await req1P;
+        await waitSent(ch.dc, 4);
+        const req2Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[3])).plaintext));
+        eq("v4 Channel Seam 3: valid implicit commit promotes, resolves req1, and flushes queued req2 at epoch 2",
+          res1.status === 200 && ch.pendingRatchet === null && ch.sendPaused === false && ch.pskEpoch === 2 &&
+          req2Obj.t === "req" && req2Obj.path === "/api/p/demo/notes", true);
+        req2P.catch(() => {});
+        ch.end("closed");
+        ownerB.poison();
+
+        // 3) Sibling-tab epoch-mismatch in handleRatchetPrepare -> clean epoch-stale-retry!
+        await pskAdvanceEpoch(chOwner, guestID, 2); // sibling tab advances IDB 2 -> 3
+        const staleBoard = { ownerID: chOwner, projectID: PROJECT, _epochStaleRetried: false, gone() {}, update() {} };
+        const chStale = new Channel(staleBoard);
+        chStale.dc = makeFakeDC(); chStale.isV4 = true; chStale.bound = true; chStale.state = "ready"; chStale.pskEpoch = 2;
+        chStale.v4 = await V4ChannelCipher.create("guest", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 2, chCk2);
+        await chStale.handleRatchetPrepare({ t: "ratchet_prepare", epoch: 3 });
+        eq("v4 Channel multi-tab: sibling epoch-mismatch recovers via epoch-stale-retry",
+          chStale.code === "epoch-stale-retry" && staleBoard._epochStaleRetried === true && chStale.v4.send.poisoned === true, true);
+
+        // 4) Channel.end(code, true) while drainOut() is in-flight (this.sending === true) poisons without concurrent seal!
+        const busyBoard = { ownerID: chOwner, projectID: PROJECT, gone() {}, update() {} };
+        const chBusy = new Channel(busyBoard);
+        chBusy.dc = makeFakeDC(); chBusy.isV4 = true; chBusy.bound = true; chBusy.state = "ready"; chBusy.sending = true;
+        chBusy.v4 = await V4ChannelCipher.create("guest", chCid, PROJECT, OFP, GFP, ON, GN, "psk", "psk-v1", 0, chCk0);
+        chBusy.end("bad-frame", true);
+        await new Promise(r => setTimeout(r, 20));
+        eq("v4 Channel end(): concurrent sending skips seal and poisons immediately",
+          chBusy.dc.sent.length === 0 && chBusy.v4.send.poisoned === true, true);
+
+        await pskDelete(chOwner);
+      } finally { device = savedDev; }
       ownerCh.poison(); guestCh.poison();
     }
 
