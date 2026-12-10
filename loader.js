@@ -2740,6 +2740,7 @@ class Board {
       if (d.t === "term-open") {
         const fail = (code, message) => this.port === port && !this.closed && port.postMessage({ v: 1, t: "term-event", event: { t: "term-err", sid, code, message } });
         if (this !== current) return fail("not-active", "board frame is not active");
+        if (this.termSids.has(sid)) return fail("duplicate-id", "terminal stream id already open");
         if (!allowedTermWS(this.all, this.project, d.path)) return fail("not-allowed", "terminal path not allowed");
         if (!ch || ch.over || ch.state !== "ready") return fail((ch && ch.code) || "reconnecting", "channel not ready");
         channelPool.touch(this.key);

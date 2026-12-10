@@ -173,8 +173,8 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `b6cfb99185440ec146d02f2b83bd760c9b42550e2a1addf5e178e90ba7067858` |
-| `loader.js` | `010fc467eded2863a0b175e9a049d007e0a2fb11ad231bb8e5cafaa412b8d48a` |
+| `index.html` | `6e94437741236b1f75023b165912a24835669d64d3c5fef052280c368d5a1d85` |
+| `loader.js` | `658cb98bf72e21edab53779e08ffa633010e0de6c43e1bcc5ce4c4cea5cc5b48` |
 | `loader.css` | `7ad49577eb932d18de6c292b7a53e3e01419eb7fd11a58428dbf5117b9d8f5c7` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
 | `sw.js` | `4f4036f0896e94561feb7373ded77c197d8f24b3ab2912aec0fe7dc66acfa79d` |
