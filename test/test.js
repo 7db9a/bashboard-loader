@@ -223,6 +223,34 @@
         && !allowed("demo", "GET", "/api/all/trajectory/episodes/demo/card-one")
         && !allowed("demo", "GET", "/api/plane/servers/lab/trajectory")
         && !allowed("demo", "GET", "/api/plane/servers/lab/trajectory/episodes/demo/card-one"), true);
+
+      // Remote owner terminal allowlists & WebSocket path validation.
+      eq("allowed/allowedAll allow vendored xterm assets and refuse arbitrary static paths",
+        allowed("demo", "GET", "/static/xterm/xterm.js") && allowed("demo", "GET", "/static/xterm/xterm.css")
+        && allowed("demo", "GET", "/static/xterm/addon-fit.js") && allowedAll("GET", "/static/xterm/xterm.js")
+        && !allowed("demo", "GET", "/static/xterm/other.js") && !allowedAll("GET", "/static/other.js"), true);
+      eq("allowed allows own-project terminal ticket/history and refuses cross-project or General",
+        allowed("demo", "POST", "/api/p/demo/terminal/demo-manager/ticket")
+        && allowed("demo", "GET", "/api/p/demo/terminal/demo-manager/history")
+        && !allowed("demo", "POST", "/api/p/other/terminal/other-manager/ticket")
+        && !allowed("demo", "POST", "/api/all/terminal/_bashboard-manager/ticket")
+        && !allowed("demo", "POST", "/api/all/owner/terminal"), true);
+      eq("allowedAll allows board & General terminal ticket/history and refuses local-only POST /api/all/owner/terminal",
+        allowedAll("POST", "/api/all/terminal/_bashboard-manager/ticket")
+        && allowedAll("GET", "/api/all/terminal/_bashboard-manager/history")
+        && allowedAll("GET", "/api/all/owner/terminal")
+        && !allowedAll("POST", "/api/all/owner/terminal")
+        && allowedAll("POST", "/api/p/demo/terminal/demo-manager/ticket")
+        && allowedAll("GET", "/api/p/demo/terminal/demo-manager/history"), true);
+      const tok = "abcdefghijklmnop12345678";
+      eq("allowedTermWS validates scoped paths and query params",
+        allowedTermWS(false, "demo", `/api/p/demo/terminal/demo-manager/ws?ticket=${tok}&cols=80&rows=24`)
+        && !allowedTermWS(false, "demo", `/api/p/other/terminal/other-manager/ws?ticket=${tok}`)
+        && !allowedTermWS(false, "demo", `/api/all/terminal/_bashboard-manager/ws?ticket=${tok}`)
+        && allowedTermWS(true, "", `/api/all/terminal/_bashboard-manager/ws?ticket=${tok}&cols=120&rows=40`)
+        && allowedTermWS(true, "", `/api/p/demo/terminal/demo-manager/ws?ticket=${tok}`)
+        && !allowedTermWS(true, "", `/api/p/demo/terminal/demo-manager/ws?ticket=${tok}&extra=1`)
+        && !allowedTermWS(true, "", `/api/p/demo/terminal/demo-manager/ws?ticket=short`), true);
     }
 
     // Unified FSR-v4 Mode 1 KAT parity (matches link/proto/testdata/unified-fsr-v4-kat.json byte-for-byte).

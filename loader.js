@@ -1681,14 +1681,15 @@ const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
 const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added", "all",
-  "rekey", "ratchet_prepare", "ratchet_commit"]);
+  "rekey", "ratchet_prepare", "ratchet_commit",
+  "term-opened", "term-data", "term-close", "term-err"]);
 const ALARM_CODES = new Set(["owner-key", "key-changed", "pq-downgrade", "unsupported-pq", "no-psk"]);
 const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
 const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
 class Channel {
   constructor(board) {
     Object.assign(this, {
-      board, next: 1, wait: new Map(), queue: [], ctrlOut: [], dataOut: [], parts: new Map(),
+      board, next: 1, wait: new Map(), queue: [], ctrlOut: [], dataOut: [], parts: new Map(), terms: new Map(),
       early: [], ice: [], chain: Promise.resolve(), phase: "rendezvous",
       isV4: false, v4: null, pskEpoch: 0, pqMode: "", pqSuite: "", _initCK: null,
       sending: false, sendPaused: false, pendingRatchet: null,
@@ -2022,6 +2023,8 @@ class Channel {
     } else if (f.t === "ratchet_commit") {
       if (!this.isV4 || !this.v4) return this.end("bad-frame", true);
       await this.handleRatchetCommit(f);
+    } else if (f.t === "term-opened" || f.t === "term-data" || f.t === "term-close" || f.t === "term-err") {
+      this.onTermFrame(f);
     } else if (f.t === "error" && f.id === undefined) this.end(f.code);
     else if (f.t === "res" || f.t === "cont") this.piece(f);
     else this.deliver(f.id, f);
@@ -2139,10 +2142,51 @@ class Channel {
     const sig = await sign(device, deviceMessage(this.ownerNonce, this.board.ownerID, device.id, d.alg, d.key, d.label, hash));
     return this.ask({ t: "add-device", alg: d.alg, key: d.key, label: d.label, sig, secret: d.secret });
   }
+  onTermFrame(f) {
+    const sid = typeof f.sid === "string" ? f.sid : "";
+    if (!sid) return;
+    const cb = this.terms.get(sid);
+    if (f.t === "term-close" || f.t === "term-err") this.terms.delete(sid);
+    if (cb) try { cb(f); } catch {}
+  }
+  termOpen(sid, path, cols, rows, cb) {
+    if (this.over || this.state !== "ready") {
+      try { cb({ t: "term-err", sid, code: this.code || "reconnecting", message: "channel not ready" }); } catch {}
+      return;
+    }
+    this.terms.set(sid, cb);
+    this.dataOut.push(JSON.stringify({ t: "term-open", sid, path, cols, rows }));
+    this.drainOut();
+  }
+  termSend(sid, data, bin) {
+    if (this.over || !this.terms.has(sid)) return;
+    this.dataOut.push(JSON.stringify({ t: "term-data", sid, data, bin: !!bin }));
+    this.drainOut();
+  }
+  termResize(sid, cols, rows) {
+    if (this.over || !this.terms.has(sid)) return;
+    this.dataOut.push(JSON.stringify({ t: "term-resize", sid, cols, rows }));
+    this.drainOut();
+  }
+  termAck(sid, ack) {
+    if (this.over || !this.terms.has(sid) || !(ack > 0)) return;
+    this.dataOut.push(JSON.stringify({ t: "term-ack", sid, ack }));
+    this.drainOut();
+  }
+  termClose(sid, code, reason) {
+    this.terms.delete(sid);
+    if (this.over) return;
+    this.dataOut.push(JSON.stringify({ t: "term-close", sid, close_code: code || 1000, message: reason || "" }));
+    this.drainOut();
+  }
   end(code, tell, rv) {
     if (this.over) return;
     this.over = true; this.code = code; clearTimeout(this.timer);
     this.ctrlOut = []; this.dataOut = []; this.sendPaused = false;
+    for (const [sid, cb] of this.terms) {
+      try { cb({ t: "term-close", sid, close_code: 1006, message: code || "closed" }); } catch {}
+    }
+    this.terms.clear();
     if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
     if (this.pendingRatchet) { zeroBytes(this.pendingRatchet.nextCK); this.pendingRatchet = null; }
     if (tell && this.dc && this.dc.readyState === "open") {
@@ -2433,6 +2477,7 @@ class Board {
     this.accessTier = this.all ? "all_lease" : ((accepted[invite.owner_id + "/" + invite.project_id] && accepted[invite.owner_id + "/" + invite.project_id].accessTier) || "guest");
     this.hibernated = false;
     this.lastSeen = null;
+    this.termSids = new Set();
     this.path = "/";
     this.pageProject = this.all ? "" : this.project;
     this.key = this.ownerID + "/" + this.projectID;
@@ -2548,7 +2593,18 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) { this.port.onmessage = null; this.port.close(); } if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; this.unified = false; if (current === this) { root.classList.remove("band"); syncUnified(); } }
+  frameDrop() {
+    if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id);
+    if (artState && artState.board === this) closeArtifact();
+    if (this.termSids && this.termSids.size) {
+      for (const sid of this.termSids) { if (this.ch) this.ch.termClose(sid, 1000, "frame-closed"); }
+      this.termSids.clear();
+    }
+    if (this.port) { this.port.onmessage = null; this.port.close(); }
+    if (this.iframe) this.iframe.remove();
+    this.port = this.iframe = null; this.band = false; this.unified = false;
+    if (current === this) { root.classList.remove("band"); syncUnified(); }
+  }
   booted(e) {
     if (this.port) return this.frame();
     const mc = new MessageChannel();
@@ -2676,6 +2732,38 @@ class Board {
       if (bytes.byteLength < 1) return done(false, "bad-html");
       if (bytes.byteLength > MAX_DOWNLOAD) return done(false, "too-large");
       openHtmlArtifact(this, safeDownloadName(d.name), d.text, bytes).then(() => done(true), e => done(false, (e && e.message) || "html-failed"));
+      return;
+    }
+    if (d && d.v === 1 && typeof d.t === "string" && d.t.startsWith("term-")) {
+      const sid = typeof d.sid === "string" ? d.sid : "";
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(sid)) return;
+      if (d.t === "term-open") {
+        const fail = (code, message) => this.port === port && !this.closed && port.postMessage({ v: 1, t: "term-event", event: { t: "term-err", sid, code, message } });
+        if (this !== current) return fail("not-active", "board frame is not active");
+        if (!allowedTermWS(this.all, this.project, d.path)) return fail("not-allowed", "terminal path not allowed");
+        if (!ch || ch.over || ch.state !== "ready") return fail((ch && ch.code) || "reconnecting", "channel not ready");
+        channelPool.touch(this.key);
+        this.termSids.add(sid);
+        const cols = Number.isFinite(d.cols) ? Math.max(10, Math.min(400, Math.round(d.cols))) : 80;
+        const rows = Number.isFinite(d.rows) ? Math.max(4, Math.min(200, Math.round(d.rows))) : 24;
+        ch.termOpen(sid, d.path, cols, rows, ev => {
+          if (ev && (ev.t === "term-close" || ev.t === "term-err")) this.termSids.delete(sid);
+          if (this.port === port && !this.closed) port.postMessage({ v: 1, t: "term-event", event: ev });
+        });
+        return;
+      }
+      if (!this.termSids.has(sid) || !ch) return;
+      if (d.t === "term-data" && typeof d.data === "string") {
+        channelPool.touch(this.key);
+        ch.termSend(sid, d.data, !!d.bin);
+      } else if (d.t === "term-resize" && Number.isFinite(d.cols) && Number.isFinite(d.rows)) {
+        ch.termResize(sid, Math.max(10, Math.min(400, Math.round(d.cols))), Math.max(4, Math.min(200, Math.round(d.rows))));
+      } else if (d.t === "term-ack" && Number.isFinite(d.ack) && d.ack > 0) {
+        ch.termAck(sid, Math.round(d.ack));
+      } else if (d.t === "term-close") {
+        this.termSids.delete(sid);
+        ch.termClose(sid, Number.isFinite(d.close_code) ? Math.round(d.close_code) : 1000, typeof d.message === "string" ? d.message : "");
+      }
       return;
     }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
@@ -3611,19 +3699,56 @@ function safeDownloadName(raw) {
   return n || "attachment";
 }
 
+// Static vendored xterm assets (server still enforces owner lease + remote_terminal opt-in).
+function isStaticXterm(p) {
+  return p.length === 3 && p[0] === "static" && p[1] === "xterm"
+    && (p[2] === "xterm.js" || p[2] === "xterm.css" || p[2] === "addon-fit.js");
+}
+
+// Strict terminal WebSocket path+query allowlist matching link/terminal.go.
+function allowedTermWS(allScope, project, path) {
+  if (typeof path !== "string" || path[0] !== "/" || /[\r\n#%\\]/.test(path) || path.includes("//")) return false;
+  const qi = path.indexOf("?");
+  if (qi < 0) return false;
+  const base = path.slice(0, qi), qs = path.slice(qi + 1);
+  if (!qs) return false;
+  const p = base.slice(1).split("/");
+  if (p.some(s => s === "" || s === "." || s === "..")) return false;
+  const seg = s => /^[A-Za-z0-9_-]{1,64}$/.test(s);
+  const okBase = (allScope && p.length === 5 && p[0] === "api" && p[1] === "all" && p[2] === "terminal" && seg(p[3]) && p[4] === "ws")
+    || (p.length === 6 && p[0] === "api" && p[1] === "p" && seg(p[2]) && p[3] === "terminal" && seg(p[4]) && p[5] === "ws" && (allScope || p[2] === project));
+  if (!okBase) return false;
+  const params = new URLSearchParams(qs);
+  const seen = new Set();
+  for (const [k] of params) {
+    if (seen.has(k) || (k !== "ticket" && k !== "cols" && k !== "rows")) return false;
+    seen.add(k);
+  }
+  const ticket = params.get("ticket") || "";
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(ticket)) return false;
+  const cols = params.get("cols"), rows = params.get("rows");
+  if (cols !== null && (!/^\d{1,3}$/.test(cols) || Number(cols) < 10 || Number(cols) > 400)) return false;
+  if (rows !== null && (!/^\d{1,3}$/.test(rows) || Number(rows) < 4 || Number(rows) > 200)) return false;
+  return true;
+}
+
 // The board's requests: link/PROTOCOL.md v3, for its own project only.
 function allowed(project, method, path) {
   if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return false;
   const p = path === "/" ? [] : path.slice(1).split("/");
   if (p.some(s => s === "" || s === "." || s === "..")) return false;
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
-  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || is("api", "p", project, "state") || is("api", "p", project, "chat", "*") || is("api", "p", project, "chat", "*", "files", "*", "b64") || is("api", "p", project, "changes", "*");
+  if (method === "GET") return !p.length || is("index.html") || is("p", project) || is("api", "projects") || isStaticXterm(p)
+    || is("api", "p", project, "state") || is("api", "p", project, "chat", "*") || is("api", "p", project, "chat", "*", "files", "*", "b64")
+    || is("api", "p", project, "changes", "*") || is("api", "p", project, "terminal", "*", "history");
   if (method === "POST") return is("api", "p", project, "notes") || is("api", "p", project, "notes", "*") || is("api", "p", project, "chat")
     || is("api", "p", project, "kickoff") || is("api", "p", project, "land") || is("api", "p", project, "merge")
     || is("api", "p", project, "manager") || is("api", "p", project, "lander") || is("api", "p", project, "skip")
     || is("api", "p", project, "pause") || is("api", "p", project, "continue")
     || is("api", "p", project, "owner", "challenge") || is("api", "p", project, "owner", "stepup")
-    || is("api", "p", project, "owner", "enroll", "challenge") || is("api", "p", project, "owner", "enroll");
+    || is("api", "p", project, "owner", "lock")
+    || is("api", "p", project, "owner", "enroll", "challenge") || is("api", "p", project, "owner", "enroll")
+    || is("api", "p", project, "terminal", "*", "ticket");
   return method === "DELETE" && is("api", "p", project, "notes", "*");
 }
 
@@ -3635,10 +3760,13 @@ function allowedAll(method, path) {
   const p = path === "/" ? [] : path.slice(1).split("/");
   if (p.some(s => s === "" || s === "." || s === "..")) return false;
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
-  if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects")
+  if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects") || isStaticXterm(p)
     || is("api", "all", "state") || is("api", "all", "chat") || is("api", "all", "chat", "files", "*", "b64")
+    || is("api", "all", "owner", "tempo") || is("api", "all", "owner", "terminal")
+    || is("api", "all", "terminal", "*", "history")
     || is("api", "all", "trajectory") || is("api", "all", "trajectory", "episodes", "*", "*")
     || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "chat", "*", "files", "*", "b64") || is("api", "p", "*", "changes", "*")
+    || is("api", "p", "*", "terminal", "*", "history")
     || is("api", "p", "*", "trajectory") || is("api", "p", "*", "trajectory", "episodes", "*")
     || is("api", "plane") || is("api", "plane", "drafts")
     || is("api", "plane", "servers", "*", "all", "state") || is("api", "plane", "servers", "*", "all", "chat")
@@ -3646,12 +3774,16 @@ function allowedAll(method, path) {
     || is("api", "plane", "boards", "*", "state") || is("api", "plane", "boards", "*", "chat", "*");
   if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
     || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
+    || is("api", "all", "owner", "lock") || is("api", "all", "owner", "tempo")
     || is("api", "all", "owner", "enroll") || is("api", "all", "owner", "enroll", "challenge")
+    || is("api", "all", "terminal", "*", "ticket")
     || is("api", "p", "*", "notes") || is("api", "p", "*", "notes", "*") || is("api", "p", "*", "chat")
     || is("api", "p", "*", "kickoff") || is("api", "p", "*", "land") || is("api", "p", "*", "merge")
     || is("api", "p", "*", "manager") || is("api", "p", "*", "lander") || is("api", "p", "*", "skip")
     || is("api", "p", "*", "pause") || is("api", "p", "*", "continue")
     || is("api", "p", "*", "owner", "challenge") || is("api", "p", "*", "owner", "stepup")
+    || is("api", "p", "*", "owner", "lock")
+    || is("api", "p", "*", "terminal", "*", "ticket")
     || is("api", "plane", "drafts", "*", "approve")
     || is("api", "plane", "servers", "*", "all", "chat")
     || is("api", "plane", "servers", "*", "all", "manager")

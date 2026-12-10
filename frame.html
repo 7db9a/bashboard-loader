@@ -12,10 +12,21 @@
 // writes the page into itself. README.md, "The board's frame", says why it is built so.
 (() => {
   if (parent === self) return;
-  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0, htmlNext = 0, switchNext = 0;
+  let port = null, next = 0, ownerNext = 0, dlNext = 0, pdfNext = 0, htmlNext = 0, switchNext = 0, termNext = 0;
   let planeSnap = null;
-  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map(), switchWaiting = new Map();
+  const waiting = new Map(), ownerWaiting = new Map(), dlWaiting = new Map(), pdfWaiting = new Map(), htmlWaiting = new Map(), switchWaiting = new Map(), termStreams = new Map();
   const clonePlane = s => s ? JSON.parse(JSON.stringify(s)) : null;
+  const b64ToBytes = s => {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+  const bytesToB64 = u8 => {
+    let s = "";
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
   addEventListener("message", e => {
     const d = e.data;
     // One-shot sandboxed HTML preview: no MessagePort, no DASH_LOADER.
@@ -83,6 +94,14 @@
         else w.no(new Error(r.error || "html failed"));
         return;
       }
+      // multiplexed owner-lease terminal stream event
+      if (r && r.t === "term-event" && r.event && typeof r.event === "object") {
+        const ev = r.event;
+        const ts = termStreams.get(ev.sid);
+        if (!ts) return;
+        ts._handle(ev);
+        return;
+      }
       const w = r && waiting.get(r.id);
       if (!w) return;
       waiting.delete(r.id);
@@ -134,6 +153,88 @@
         const id = ++switchNext;
         switchWaiting.set(id, { ok, no });
         port.postMessage({ v: 1, t: "switch-server", id, ownerId, target: pathOrProject });
+      }),
+      // Multiplexed owner-lease terminal stream transport (WebSocket-like adapter over MessagePort).
+      terminal: Object.freeze({
+        open: opts => {
+          const sid = "t" + (++termNext);
+          const cols = opts && Number.isFinite(opts.cols) ? Math.round(opts.cols) : 80;
+          const rows = opts && Number.isFinite(opts.rows) ? Math.round(opts.rows) : 24;
+          const path = opts && typeof opts.path === "string" ? opts.path : "";
+          let ackPending = 0;
+          const handle = {
+            readyState: 0,
+            CONNECTING: 0,
+            OPEN: 1,
+            CLOSING: 2,
+            CLOSED: 3,
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+            send: data => {
+              if (handle.readyState !== 1) return;
+              if (typeof data === "string") {
+                port.postMessage({ v: 1, t: "term-data", sid, data, bin: false });
+              } else if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
+                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                port.postMessage({ v: 1, t: "term-data", sid, data: bytesToB64(u8), bin: true });
+              }
+            },
+            resize: (c, r) => {
+              if (handle.readyState !== 1) return;
+              port.postMessage({ v: 1, t: "term-resize", sid, cols: c, rows: r });
+            },
+            close: (code = 1000, reason = "") => {
+              if (handle.readyState === 3) return;
+              handle.readyState = 3;
+              termStreams.delete(sid);
+              port.postMessage({ v: 1, t: "term-close", sid, close_code: code, message: String(reason || "") });
+            },
+            _handle: ev => {
+              if (ev.t === "term-opened") {
+                if (handle.readyState !== 0) return;
+                handle.readyState = 1;
+                if (typeof handle.onopen === "function") handle.onopen({});
+                return;
+              }
+              if (ev.t === "term-data") {
+                if (handle.readyState !== 1) return;
+                if (ev.bin) {
+                  let u8;
+                  try { u8 = b64ToBytes(ev.data || ""); } catch { return; }
+                  ackPending += u8.byteLength;
+                  if (ackPending >= 32768) {
+                    const n = ackPending;
+                    ackPending = 0;
+                    port.postMessage({ v: 1, t: "term-ack", sid, ack: n });
+                  }
+                  if (typeof handle.onmessage === "function") handle.onmessage({ data: u8.buffer });
+                } else if (typeof handle.onmessage === "function") {
+                  handle.onmessage({ data: String(ev.data || "") });
+                }
+                return;
+              }
+              if (ev.t === "term-err") {
+                if (handle.readyState === 3) return;
+                handle.readyState = 3;
+                termStreams.delete(sid);
+                if (typeof handle.onerror === "function") handle.onerror({ code: ev.code, message: ev.message });
+                if (typeof handle.onclose === "function") handle.onclose({ code: 1006, reason: ev.message || ev.code || "terminal error" });
+                return;
+              }
+              if (ev.t === "term-close") {
+                if (handle.readyState === 3) return;
+                handle.readyState = 3;
+                termStreams.delete(sid);
+                if (typeof handle.onclose === "function") handle.onclose({ code: ev.close_code || 1000, reason: ev.message || "" });
+              }
+            },
+          };
+          termStreams.set(sid, handle);
+          port.postMessage({ v: 1, t: "term-open", sid, path, cols, rows });
+          return handle;
+        },
       }),
     });
     document.open(); document.write(d.html); document.close();

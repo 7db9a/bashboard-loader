@@ -173,15 +173,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `e5a119372287a522c172dc065eb6811e9120285056e48147a7981c27696b4e9f` |
-| `loader.js` | `25e30f8962b59fc4238ecd432dc81c3bc68ebd7c6c5bcfeb847aa4112a3e01b5` |
+| `index.html` | `b6cfb99185440ec146d02f2b83bd760c9b42550e2a1addf5e178e90ba7067858` |
+| `loader.js` | `010fc467eded2863a0b175e9a049d007e0a2fb11ad231bb8e5cafaa412b8d48a` |
 | `loader.css` | `7ad49577eb932d18de6c292b7a53e3e01419eb7fd11a58428dbf5117b9d8f5c7` |
-| `frame.html` | `3c9cb86e20b05ed78f3c3b73b549fb60b11228232e601b2bffabd8bfa0445c79` |
+| `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
 | `sw.js` | `4f4036f0896e94561feb7373ded77c197d8f24b3ab2912aec0fe7dc66acfa79d` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `de97a72f2a05f0d104d0479904ccdb7c3498a6da74c10e7951bf98fbbe5606a9` |
+| `test/test.js` | `2a0eed90ea6115ef40520f7e49ff04f9468f5f82c9e7ef70d7f40cf7fca67fe6` |
 <!-- /hashes -->
 
 ## The board's frame
