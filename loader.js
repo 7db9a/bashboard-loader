@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.0.1";
+const VERSION = "3.1.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -2429,6 +2429,7 @@ class Board {
     Object.assign(this, { ownerID: invite.owner_id, projectID: invite.project_id, owner: invite.seal.owner_name,
       project: invite.seal.project_name, via: invite.seal.via, shared: invite.shared, vouchFrom: invite.seal.vouch_from || "", twice: invite.twice });
     this.all = !!(invite.all || invite.seal.project_name === "All boards");
+    this.unified = false;
     this.accessTier = this.all ? "all_lease" : ((accepted[invite.owner_id + "/" + invite.project_id] && accepted[invite.owner_id + "/" + invite.project_id].accessTier) || "guest");
     this.hibernated = false;
     this.lastSeen = null;
@@ -2547,7 +2548,7 @@ class Board {
     this.iframe.src = "frame.html";
     this.el.append(this.iframe);
   }
-  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) { this.port.onmessage = null; this.port.close(); } if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; if (current === this) root.classList.remove("band"); }
+  frameDrop() { if (ownerPending && ownerPending.board === this) ownerCancel(this, ownerPending.id); if (artState && artState.board === this) closeArtifact(); if (this.port) { this.port.onmessage = null; this.port.close(); } if (this.iframe) this.iframe.remove(); this.port = this.iframe = null; this.band = false; this.unified = false; if (current === this) { root.classList.remove("band"); syncUnified(); } }
   booted(e) {
     if (this.port) return this.frame();
     const mc = new MessageChannel();
@@ -2604,7 +2605,11 @@ class Board {
     if (wasCurrent || !current) show(b);
     await this.forget();
   }
-  tell() { if (this.port && this.band) this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: paneOpen() && !isPhone() }); }
+  tell() {
+    if (!this.port || !this.band) return;
+    const unified = isUnifiedNow() && current === this;
+    this.port.postMessage({ v: 1, t: "ui", look: lookNow(), rail: !unified && paneOpen() && !isPhone(), unified });
+  }
   sendEnroll() {
     if (current !== this || !this.port || !this.band || !pendingEnroll || pendingEnroll.key !== this.key) return false;
     const code = pendingEnroll.code;
@@ -2616,7 +2621,21 @@ class Board {
   fromPage(d, port) {
     if (this.port !== port || this.closed) return;
     const ch = this.ch;
-    if (d && d.v === 1 && d.t === "band") { this.band = true; if (current === this) root.classList.add("band"); this.tell(); this.sendEnroll(); return; }
+    if (d && d.v === 1 && d.t === "band") {
+      this.band = true;
+      this.unified = !!d.unified;
+      if (current === this) root.classList.add("band");
+      syncUnified();
+      this.tell();
+      this.sendEnroll();
+      return;
+    }
+    if (d && d.v === 1 && d.t === "open-security") {
+      if (this !== current) return;
+      if (isUnifiedNow()) setSecurityOpen(true);
+      else setPane(true);
+      return;
+    }
     if (d && d.v === 1 && d.t === "owner") return ownerCeremony(this, d);
     if (d && d.v === 1 && d.t === "go" && this.all) { if (this !== current) return; return this.go(d.path); }
     if (d && d.v === 1 && d.t === "switch-server" && Number.isInteger(d.id)) {
@@ -2786,9 +2805,11 @@ function show(b) {
   for (const x of boards.values()) x.el.hidden = x !== b;
   if (b) $("#title").textContent = `${b.project} · ${b.owner}`; else $("#title").innerHTML = BRAND_HTML;
   $("#empty").hidden = !!b || !session;
+  root.classList.remove("sec-open");
   root.classList.toggle("board-open", !!b); root.classList.toggle("band", !!(b && b.band));
+  syncUnified();
   renderBoards();
-  if (b) b.notifyPlane();
+  if (b) { b.tell(); b.notifyPlane(); }
 }
 function openBoard(invite, look = true) {
   const b = boards.get(invite.owner_id + "/" + invite.project_id) || new Board(invite);
@@ -2838,8 +2859,9 @@ async function pinOwner(seal, pq = null) {
   if (dirty) await dbPut("pins", pinKey(seal.owner_id), old);
   return old;
 }
-function note(text, loud) { $("#note").textContent = text; $("#note").className = loud ? "loud" : "error"; $("#note").hidden = !text; }
-const lineUp = up => document.querySelectorAll(".line").forEach(e => e.hidden = up);
+let lineConnected = true;
+function note(text, loud) { $("#note").textContent = text; $("#note").className = loud ? "loud" : "error"; $("#note").hidden = !text; syncUnified(); }
+const lineUp = up => { lineConnected = !!up; document.querySelectorAll(".line").forEach(e => e.hidden = up); syncShield(); };
 
 // ---------------------------------------------------------------- invites and the code
 let invSeq = 0;
@@ -3102,32 +3124,34 @@ function renderBoards() {
   const hasQrCards = qrRows.some(p => (p.mode === "link" && (p.state === "asking" || p.state === "asked")) ||
     (p.state === "confirm" && !!p.reply));
   const rows = new Map();
-  for (const [k, a] of Object.entries(accepted)) rows.set(k, { ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project, accepted: true });
-  for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, local: true });
-  for (const x of invites) rows.set(x.invite.owner_id + "/" + x.invite.project_id, { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name, project: x.seal.project_name });
+  for (const [k, a] of Object.entries(accepted)) rows.set(k, { ownerID: a.ownerID, projectID: a.projectID, owner: a.owner, project: a.project, all: !!(a.all || a.project === "All boards"), accepted: true });
+  for (const b of boards.values()) rows.set(b.key, { ownerID: b.ownerID, projectID: b.projectID, owner: b.owner, project: b.project, all: !!b.all, local: true });
+  for (const x of invites) rows.set(x.invite.owner_id + "/" + x.invite.project_id, { ownerID: x.invite.owner_id, projectID: x.invite.project_id, owner: x.seal.owner_name, project: x.seal.project_name, all: x.seal.project_name === "All boards" });
+  const rowTitle = i => (i.all || i.project === "All boards") ? `${i.owner} · All boards` : i.project;
   const line = (o, p, b) => { const [cls, word] = b ? b.word : ["", ""]; return h("span", { className: "bline" }, h("span", { className: "bowner" }, o + "'s"), b && b.vouchFrom ? h("span", { className: "chip on" }, `added by your ${b.vouchFrom}`) : null, word ? h("span", { className: "chip " + cls }, word) : null); };
   const pick = (o, p) => () => {
     const x = invites.find(i => i.invite.owner_id === o && i.invite.project_id === p);
     if (x) return;
     const b = boards.get(o + "/" + p);
-    if (b) { show(b); if (!b.ch || b.ch.over) b.reconnect(true); if (isPhone()) closePane(); return; }
+    if (b) { show(b); if (!b.ch || b.ch.over) b.reconnect(true); if (isPhone() || root.classList.contains("unified")) closePane(); return; }
     const a = accepted[o + "/" + p];
     if (a) {
       openBoard({ owner_id: a.ownerID, project_id: a.projectID, shared: true, twice: false,
         seal: { owner_id: a.ownerID, project_id: a.projectID, owner_name: a.owner, project_name: a.project, via: a.via, vouch_from: a.vouchFrom || undefined } });
-      if (isPhone()) closePane();
+      if (isPhone() || root.classList.contains("unified")) closePane();
     }
   };
   $("#blist").replaceChildren(...[...rows.values()].map(i => {
     const b = boards.get(i.ownerID + "/" + i.projectID), cur = !!b && b === current;
     return h("li", { className: cur ? "current" : "" }, h("button", { className: "brow", ariaCurrent: cur ? "page" : null, onclick: pick(i.ownerID, i.projectID) },
-      icon("board"), h("span", { className: "bname" }, i.project), line(i.owner, i.project, b)));
+      icon("board"), h("span", { className: "bname" }, rowTitle(i)), line(i.owner, i.project, b)));
   }), ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, icon("board"),
     h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
     h("span", { className: "bline" }, p.state === "confirm" ? "ready to open" : "asking to join…")))),
     ...(rows.size || invites.length || qrRows.length ? [] : [h("li", { className: "hint" }, "No boards yet. Send your code to someone who wants to share a board with you.")]));
+  const yc = $("#yoursCount"); if (yc) yc.textContent = String(rows.size);
   $("#elist").replaceChildren(...[...rows.values()].map(i => h("li", {}, h("button", { className: "brow", onclick: pick(i.ownerID, i.projectID) },
-    h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, i.project), line(i.owner, i.project, boards.get(i.ownerID + "/" + i.projectID)), icon("chev")))),
+    h("span", { className: "tile" }, icon("board")), h("span", { className: "bname" }, rowTitle(i)), line(i.owner, i.project, boards.get(i.ownerID + "/" + i.projectID)), icon("chev")))),
     ...qrRows.map(p => h("li", {}, h("div", { className: "brow" }, h("span", { className: "tile" }, icon("board")),
       h("span", { className: "bname" }, p.reply ? p.reply.seal.project_name : "A board invite"),
       h("span", { className: "bline" }, p.state === "confirm" ? (p.mode === "qr" ? "ready to open" : "compare the digits") : "asking to join…")))),
@@ -3151,31 +3175,121 @@ function renderBoards() {
       pqUp.hidden = true;
     }
   }
-  $("#invites-h").hidden = !(invites.length || hasQrCards);
+  const hasInv = !!(invites.length || hasQrCards);
+  const ig = $("#invitesGroup"); if (ig) ig.hidden = !hasInv;
+  $("#invites-h").hidden = !hasInv;
   $("#invites").replaceChildren(...qrCardsFor(), ...invites.map(inviteCard));
+  syncUnified();
+  syncShield();
   $("#homeCode").replaceChildren(codeCard());
   const dlg = $("#codeDialogCard"); if (dlg) dlg.replaceChildren(codeCard());
   renderCode().catch(() => {});
 }
 
-// ---------------------------------------------------------------- the pane
+// ---------------------------------------------------------------- the pane & unified shield
 const root = document.documentElement, PHONE = matchMedia("(max-width: 799px)");
 const isPhone = () => PHONE.matches;
-const paneOpen = () => isPhone() ? root.classList.contains("drawer") : !root.classList.contains("fold");
+function loudAlarmActive() {
+  const n = $("#note");
+  if (n && !n.hidden && n.classList.contains("loud")) return true;
+  if (current && (current.el.classList.contains("alarm") || (current.box && current.box.childElementCount > 0))) return true;
+  return false;
+}
+function isUnifiedNow() {
+  return Boolean(session && current && current.band && current.unified && !loudAlarmActive());
+}
+function setSecurityOpen(open) {
+  if (!root.classList.contains("unified")) { root.classList.remove("sec-open"); return; }
+  root.classList.toggle("sec-open", !!open);
+  paneShown();
+}
+function syncUnified() {
+  const next = isUnifiedNow();
+  const was = root.classList.contains("unified");
+  if (!next) root.classList.remove("sec-open");
+  root.classList.toggle("unified", next);
+  const sb = $("#shieldBtn");
+  if (sb) sb.hidden = !next;
+  if (next !== was) {
+    const yp = $("#yours-panel");
+    if (yp) yp.open = !next;
+    const p = $("#pane");
+    if (p) p.setAttribute("aria-label", next ? "Device and security" : "Your boards and settings");
+    paneShown();
+  }
+  syncShield();
+}
+let shieldFpSeq = 0;
+function syncShield() {
+  const btn = $("#shieldBtn");
+  const cur = current;
+  const unified = root.classList.contains("unified");
+  const th = $("#thisboard-h");
+  if (th) th.textContent = unified && cur ? `Connection security · ${cur.owner}` : "This board";
+  const fpEl = $("#thisboard-fp");
+  if (fpEl) {
+    if (unified && cur && cur.pin && cur.pin.key) {
+      const seq = ++shieldFpSeq;
+      ownerFingerprint(cur.pin.key).then(fp => {
+        if (seq !== shieldFpSeq || current !== cur || !root.classList.contains("unified")) return;
+        fpEl.textContent = `Pinned key: ${fp}`;
+        fpEl.hidden = false;
+      }).catch(() => { if (seq === shieldFpSeq) fpEl.hidden = true; });
+    } else {
+      ++shieldFpSeq;
+      fpEl.textContent = "";
+      fpEl.hidden = true;
+    }
+  }
+  if (!btn) return;
+  if (!cur) {
+    btn.hidden = true;
+    root.classList.remove("sec-legacy");
+    return;
+  }
+  const meta = pskMeta.get(cur.ownerID) || null;
+  const isV4 = !!(meta || (cur.ch && cur.ch.isV4));
+  btn.classList.toggle("legacy", !isV4);
+  root.classList.toggle("sec-legacy", unified && !isV4);
+  const qrCount = qrPending.filter(p => p.state !== "done" && ((p.mode === "link" && (p.state === "asking" || p.state === "asked")) || (p.state === "confirm" && !!p.reply))).length;
+  const invCount = invites.length + qrCount;
+  const badge = $("#shieldBadge");
+  if (badge) {
+    badge.hidden = invCount === 0;
+    badge.textContent = invCount > 9 ? "9+" : String(invCount);
+  }
+  const reconn = $("#shieldReconn");
+  if (reconn) reconn.hidden = lineConnected;
+  const parts = [];
+  if (invCount > 0) parts.push(`${invCount} pending ${invCount === 1 ? "invite" : "invites"}`);
+  if (!lineConnected) parts.push("Reconnecting rendezvous");
+  parts.push(isV4 ? `PQ v4 verified · ${cur.owner}` : `Legacy v3 · ${cur.owner} — Upgrade to post-quantum security`);
+  const label = `${parts.join(" · ")} — Device & Security`;
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+}
+const paneOpen = () => root.classList.contains("unified")
+  ? root.classList.contains("sec-open")
+  : (isPhone() ? root.classList.contains("drawer") : !root.classList.contains("fold"));
 function setPane(open) {
+  if (root.classList.contains("unified")) { setSecurityOpen(open); return; }
   if (isPhone()) { root.classList.toggle("drawer", open); if (open && !(history.state && history.state.pane)) history.pushState({ pane: true }, ""); }
   else { root.classList.toggle("fold", !open); try { localStorage.setItem("loader-pane", open ? "1" : "0"); } catch {} }
   paneShown();
 }
 function closePane() {
+  if (root.classList.contains("unified")) { setSecurityOpen(false); return; }
   if (!paneOpen()) return;
   if (isPhone() && history.state && history.state.pane) history.back(); else setPane(false);
 }
 function paneShown() {
+  const unified = root.classList.contains("unified");
   const open = paneOpen();
-  $("#pane").inert = isPhone() && !open;
-  $("#shade").hidden = !(isPhone() && open);
-  for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(open);
+  $("#pane").inert = (unified || isPhone()) && !open;
+  $("#shade").hidden = !((unified || isPhone()) && open);
+  for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(!unified && open);
+  const sb = $("#shieldBtn");
+  if (sb) sb.ariaExpanded = String(unified && open);
   for (const b of boards.values()) b.tell();
 }
 const LOOKS = ["light", "dark", "auto"];
@@ -3229,7 +3343,7 @@ function signedOut() {
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
   if (s) s.close();
   dbDel("kv", "session");
-  root.classList.remove("in", "drawer", "board-open", "band"); paneShown(); lineUp(true);
+  root.classList.remove("in", "drawer", "board-open", "band", "unified", "sec-open", "sec-legacy"); syncUnified(); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").innerHTML = BRAND_HTML;
   showWelcome();
 }
@@ -3523,9 +3637,12 @@ function allowedAll(method, path) {
   const is = (...w) => p.length === w.length && w.every((x, i) => x === "*" ? /^[A-Za-z0-9_-]{1,64}$/.test(p[i]) : p[i] === x);
   if (method === "GET") return !p.length || is("index.html") || is("p", "*") || is("api", "projects")
     || is("api", "all", "state") || is("api", "all", "chat") || is("api", "all", "chat", "files", "*", "b64")
+    || is("api", "all", "trajectory") || is("api", "all", "trajectory", "episodes", "*", "*")
     || is("api", "p", "*", "state") || is("api", "p", "*", "chat", "*") || is("api", "p", "*", "chat", "*", "files", "*", "b64") || is("api", "p", "*", "changes", "*")
+    || is("api", "p", "*", "trajectory") || is("api", "p", "*", "trajectory", "episodes", "*")
     || is("api", "plane") || is("api", "plane", "drafts")
     || is("api", "plane", "servers", "*", "all", "state") || is("api", "plane", "servers", "*", "all", "chat")
+    || is("api", "plane", "servers", "*", "trajectory") || is("api", "plane", "servers", "*", "trajectory", "episodes", "*", "*")
     || is("api", "plane", "boards", "*", "state") || is("api", "plane", "boards", "*", "chat", "*");
   if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
     || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
@@ -3558,7 +3675,9 @@ async function start() {
   try { if (localStorage.getItem("loader-pane") === "0") root.classList.add("fold"); } catch {}
   $("#menu").onclick = () => setPane(!paneOpen());
   $("#fold").onclick = () => setPane(!paneOpen());
-  const toggler = () => isPhone() ? $("#menu") : $("#fold");
+  const sb = $("#shieldBtn");
+  if (sb) sb.onclick = () => setSecurityOpen(!root.classList.contains("sec-open"));
+  const toggler = () => root.classList.contains("unified") ? $("#shieldBtn") : (isPhone() ? $("#menu") : $("#fold"));
   $("#paneClose").onclick = () => { closePane(); toggler().focus(); };
   $("#shade").onclick = closePane;
   $("#emptyOpen").onclick = () => setPane(true);
@@ -3585,10 +3704,15 @@ async function start() {
   PHONE.onchange = () => { root.classList.remove("drawer"); if (history.state && history.state.pane) history.replaceState(null, ""); paneShown(); };
   addEventListener("popstate", () => isPhone() && root.classList.contains("drawer") && !(history.state && history.state.pane) && setPane(false));
   document.addEventListener("keydown", e => {
-    if (e.key === "Escape" && paneOpen() && (isPhone() || $("#pane").contains(document.activeElement))) { e.preventDefault(); closePane(); toggler().focus(); }
+    if (e.key !== "Escape") return;
+    if (root.classList.contains("unified")) {
+      if (root.classList.contains("sec-open")) { e.preventDefault(); setSecurityOpen(false); $("#shieldBtn").focus(); }
+      return;
+    }
+    if (paneOpen() && (isPhone() || $("#pane").contains(document.activeElement))) { e.preventDefault(); closePane(); toggler().focus(); }
   });
   let sw = null;
-  $("#pane").addEventListener("touchstart", e => { sw = isPhone() && e.touches.length === 1 && !e.target.closest("input, textarea") ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
+  $("#pane").addEventListener("touchstart", e => { sw = isPhone() && !root.classList.contains("unified") && e.touches.length === 1 && !e.target.closest("input, textarea") ? [e.touches[0].clientX, e.touches[0].clientY] : null; }, { passive: true });
   $("#pane").addEventListener("touchmove", e => {
     if (!sw) return;
     const dx = e.touches[0].clientX - sw[0], dy = e.touches[0].clientY - sw[1];

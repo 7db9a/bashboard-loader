@@ -11,7 +11,7 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.0.1. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.1.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
@@ -173,15 +173,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `e0a01cf2e0e0273c81d3990dd1aeec85f983c8c536d97f957da2cd6f557a21a1` |
-| `loader.js` | `9082e66b6aea9eeefaa40e4f5ca532195caeccf443517b5e62e0d07c178bf8a8` |
-| `loader.css` | `597b4d6e79a8ea2a033175a1cce2b07e0d9c24c5a1abaa7462980ff49f3fcc25` |
-| `frame.html` | `f77aba79bf3a6c0168c9622a4abc83d186d9befcb7986714e8802f864fb689ed` |
-| `sw.js` | `c97b97b673fcff1b998b9d41c9c191b9607a729dd58e81cea9befe43fd453ab1` |
+| `index.html` | `e5a119372287a522c172dc065eb6811e9120285056e48147a7981c27696b4e9f` |
+| `loader.js` | `25e30f8962b59fc4238ecd432dc81c3bc68ebd7c6c5bcfeb847aa4112a3e01b5` |
+| `loader.css` | `7ad49577eb932d18de6c292b7a53e3e01419eb7fd11a58428dbf5117b9d8f5c7` |
+| `frame.html` | `3c9cb86e20b05ed78f3c3b73b549fb60b11228232e601b2bffabd8bfa0445c79` |
+| `sw.js` | `4f4036f0896e94561feb7373ded77c197d8f24b3ab2912aec0fe7dc66acfa79d` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `7a03673e34eaa7740a358e69ef89b59e86f0ecbcf8e5e2caaa7f2725ed8ffabe` |
+| `test/test.js` | `de97a72f2a05f0d104d0479904ccdb7c3498a6da74c10e7951bf98fbbe5606a9` |
 <!-- /hashes -->
 
 ## The board's frame

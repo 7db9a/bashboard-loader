@@ -93,7 +93,49 @@ code, .mono, .fp { font-family: ui-monospace, "SF Mono", Menlo, monospace; } .fp
 #menu .for-laptop, #menu .for-phone { display: none; line-height: 0; }
 
 /* signed out: the sign-in alone, calm, in the middle */
-html:not(.in) #bar, html:not(.in) #pane, html:not(.in) #shade { display: none !important; }
+html:not(.in) #bar, html:not(.in) #pane, html:not(.in) #shade, html:not(.in) #shieldBtn, html:not(.unified) #shieldBtn { display: none !important; }
+.sec-title { display: none; }
+html:not(.unified) #yours-summary { display: none; }
+/* Zero-Row Reserved-Slot Shield (#shieldBtn): unspoofable top-level security anchor in unified mode */
+.shield-btn {
+  position: fixed; top: 12px; right: 14px; z-index: 60;
+  width: 40px; height: 40px; min-height: 0; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; flex: none;
+  background: color-mix(in srgb, var(--on) 10%, var(--float));
+  border: 1.5px solid color-mix(in srgb, var(--on) 48%, var(--line));
+  box-shadow: var(--float-shadow); color: var(--on);
+  transition: transform .12s ease, background .15s ease, border-color .15s ease;
+}
+.shield-btn .ic { width: 20px; height: 20px; stroke-width: 1.9; }
+.shield-btn .shield-warn, .sec-title .shield-warn { display: none; }
+.shield-btn.legacy .shield-ok, html.sec-legacy .sec-title .shield-ok { display: none; }
+.shield-btn.legacy .shield-warn, html.sec-legacy .sec-title .shield-warn { display: block; }
+.shield-btn:hover { background: color-mix(in srgb, var(--on) 16%, var(--float)); }
+.shield-btn.legacy {
+  background: color-mix(in srgb, var(--you) 12%, var(--float));
+  border-color: color-mix(in srgb, var(--you) 58%, var(--line));
+  color: var(--you);
+}
+.shield-btn.legacy:hover { background: color-mix(in srgb, var(--you) 20%, var(--float)); }
+.shield-btn[aria-expanded="true"] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), var(--float-shadow);
+}
+.shield-badge {
+  position: absolute; top: -3px; right: -3px;
+  min-width: 18px; height: 18px; padding: 0 4px; border-radius: 999px;
+  background: var(--accent); color: var(--accent-ink); border: 2px solid var(--bg);
+  font-size: 10.5px; font-weight: 700; line-height: 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+  pointer-events: none;
+}
+.shield-reconn {
+  position: absolute; bottom: -1px; right: -1px;
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--you); border: 2px solid var(--bg);
+  pointer-events: none; animation: shield-pulse 1.6s ease-in-out infinite;
+}
+@keyframes shield-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .shield-reconn { animation: none; } }
 #account { max-width: 400px; margin: 0 auto; padding: 18vh 24px 32px; }
 #account .lead { color: var(--muted); margin: 0 0 18px; }
 #account .btns { display: flex; gap: 10px; margin: 20px 0 8px; flex-wrap: wrap; }
@@ -266,4 +308,57 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   #homeCode { margin-top: 14px; }
   #artDialog { max-width: 100vw; width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
   #artToggle, #artDl, #artClose { min-height: 44px; }
+}
+
+/* Unified mode (Loader 3.1.0+): iframe owns 100vw x 100dvh with its single left pane; Loader shows
+   only the top-right #shieldBtn and opens #pane as a top-level Trusted Device & Security sheet. */
+html.in.unified body { padding-left: 0 !important; padding-top: 0 !important; }
+html.in.unified #bar { display: none !important; }
+html.in.unified .board iframe { height: 100dvh; }
+html.in.unified .board > .status:not(:empty) ~ iframe { height: calc(100dvh - 30px); }
+html.in.unified #pane { display: flex; flex-direction: column; }
+html.in.unified .phead { order: 0; }
+html.in.unified .phead .brand { display: none; }
+html.in.unified .phead .sec-title { display: inline-flex; align-items: center; gap: 7px; font-size: 15.5px; font-weight: 650; }
+html.in.unified .phead .sec-title-ic { width: 18px; height: 18px; color: var(--on); }
+html.in.unified.sec-legacy .phead .sec-title-ic { color: var(--you); }
+html.in.unified #fold { display: none !important; }
+html.in.unified #paneClose { display: grid !important; }
+html.in.unified #invitesGroup { order: 1; }
+html.in.unified #thisboard { order: 2; }
+html.in.unified #deviceGroup { order: 3; }
+html.in.unified #settingsGroup { order: 4; }
+html.in.unified #yours { order: 5; margin-top: 6px; }
+html.in.unified #yours-h { display: none; }
+html.in.unified #yours-panel:not([open]) #blist { display: none; }
+html.in.unified #pq-upgrade-prompt { color: var(--you); font-weight: 560; }
+html.in.unified #thisboard-fp { margin: 4px 10px 6px; font-size: 11.5px; }
+html.in.unified.sec-open #shade { position: fixed; inset: 0; z-index: 79; background: rgba(0, 0, 0, .42); }
+@media (min-width: 800px) {
+  html.in.unified #pane {
+    left: auto; right: 16px; top: 16px; bottom: 16px;
+    width: min(400px, calc(100vw - 32px)); z-index: 80;
+    border: 1px solid var(--line); border-radius: 18px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, .35);
+    padding: 10px 12px 24px;
+  }
+  html.in.unified:not(.sec-open) #pane { display: none; }
+  html.in.unified.sec-open #pane { display: flex; }
+}
+@media (max-width: 799px) {
+  .shield-btn { top: calc(env(safe-area-inset-top) + 11px); right: 12px; width: 44px; height: 44px; }
+  html.in.unified #pane {
+    left: 0; right: 0; top: auto; bottom: 0;
+    width: 100%; max-height: 90dvh; z-index: 80;
+    border-right: 0; border-top: 1px solid var(--line);
+    border-radius: 20px 20px 0 0;
+    box-shadow: 0 -8px 32px rgba(0, 0, 0, .32);
+    padding: 10px 12px calc(24px + env(safe-area-inset-bottom));
+    transform: translateY(100%); visibility: hidden;
+    transition: transform .18s ease, visibility 0s linear .18s;
+  }
+  html.in.unified.sec-open #pane {
+    transform: none; visibility: visible;
+    transition: transform .18s ease;
+  }
 }

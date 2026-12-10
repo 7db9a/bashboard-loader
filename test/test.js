@@ -206,6 +206,23 @@
         !allowedAll("POST", "/api/plane/servers/lab/all/kickoff") && !allowedAll("POST", "/api/plane/boards/demo/merge")
         && !allowedAll("POST", "/api/plane/boards/demo/lander") && !allowedAll("POST", "/api/plane/code"), true);
       eq("allowed (per-board) refuses all 7 remote plane owner action POST routes", planeRemoteActions.every(p => !allowed("demo", "POST", p)), true);
+
+      // F2: All-boards Trajectory GET routes allowed in allowedAll(), refused for mutations and single-board allowed().
+      const trajectoryGetRoutes = [
+        "/api/all/trajectory",
+        "/api/all/trajectory/episodes/demo/card-one",
+        "/api/p/demo/trajectory",
+        "/api/p/demo/trajectory/episodes/card-one",
+        "/api/plane/servers/lab/trajectory",
+        "/api/plane/servers/lab/trajectory/episodes/demo/card-one",
+      ];
+      eq("allowedAll allows all 6 Trajectory GET routes", trajectoryGetRoutes.every(p => allowedAll("GET", p)), true);
+      eq("allowedAll refuses POST/DELETE on Trajectory GET routes", trajectoryGetRoutes.every(p => !allowedAll("POST", p) && !allowedAll("DELETE", p)), true);
+      eq("allowed (per-board) refuses /api/all/trajectory and /api/plane/servers/*/trajectory",
+        !allowed("demo", "GET", "/api/all/trajectory")
+        && !allowed("demo", "GET", "/api/all/trajectory/episodes/demo/card-one")
+        && !allowed("demo", "GET", "/api/plane/servers/lab/trajectory")
+        && !allowed("demo", "GET", "/api/plane/servers/lab/trajectory/episodes/demo/card-one"), true);
     }
 
     // Unified FSR-v4 Mode 1 KAT parity (matches link/proto/testdata/unified-fsr-v4-kat.json byte-for-byte).

@@ -29,8 +29,8 @@
     planeSnap = d.plane && typeof d.plane === "object" ? d.plane : null;
     port.onmessage = m => {
       const r = m.data;
-      // the loader's word on the look and its rail, once the page said it draws its band
-      if (r && r.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: r.look, rail: !!r.rail } }));
+      // the loader's word on the look, its rail, and unified mode, once the page said it draws its band
+      if (r && r.t === "ui") return dispatchEvent(new CustomEvent("dash-loader", { detail: { look: r.look, rail: !!r.rail, unified: !!r.unified } }));
       // multi-host directory snapshot update from the outer loader shell
       if (r && r.t === "plane" && r.plane && typeof r.plane === "object") {
         planeSnap = r.plane;
@@ -105,7 +105,8 @@
       // The top-level loader runs WebAuthn; the page only asks for the ceremony and gets
       // the credential back. The server issued the challenge and verifies the result.
       owner: Object.freeze({ get: owner("get"), create: owner("create") }),
-      band: () => port.postMessage({ v: 1, t: "band" }), // the page draws its own top band, with room for the loader's opener
+      band: opts => port.postMessage({ v: 1, t: "band", unified: !!(opts && opts.unified) }), // the page draws its own top band (and optionally its own unified left pane)
+      openSecurity: () => port.postMessage({ v: 1, t: "open-security" }), // open Loader's top-level Device & Security sheet
       go: path => port.postMessage({ v: 1, t: "go", path }), // All-boards channel: fetch path and mount a fresh frame
       download: (name, bytes) => new Promise((ok, no) => {
         const id = ++dlNext;
