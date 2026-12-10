@@ -1,4 +1,4 @@
-# Bashboard loader
+# Bashboard loader — 3.0.0
 
 The page a guest opens to see a board someone shares with them:
 **https://loader.bashboard.org**. You make a code, send it to the person who wants to
@@ -7,19 +7,34 @@ machine over an encrypted WebRTC connection; this page checks that the machine a
 the one the invite named, and runs the board in a sandboxed frame. There are no usernames
 and no passwords: this browser's key is your account.
 
+Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) ·
+[Loader source](https://github.com/7db9a/bashboard-loader) ·
+[Project site](https://bashboard.org) · [MIT License](LICENSE).
+
 Version 3.0.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
-other site. It is small on purpose, so that you can read all of it:
+other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
 | --- | --- |
 | `index.html` | The page, with its Content Security Policy and the SRI hashes of `loader.js` and `loader.css` |
-| `loader.js` | Everything the loader does (about 1,200 lines) |
-| `frame.html` | The frame a board runs in (about 45 lines) |
+| `loader.js` | Everything the loader does (3,610 lines in 3.0.0) |
+| `frame.html` | The frame a board runs in (142 lines in 3.0.0) |
 | `sw.js` | The service worker: the loader's files, offline |
 | `loader.css`, `manifest.webmanifest`, `icon.svg` | Looks, "Add to home screen", the icon |
 | `test/` | A self-test page: the v3 and Unified FSR-v4 Mode 1 protocol KATs and ratchet tests, run against `loader.js` |
 
 **Post-quantum v4 transport (Loader 3.0.0):** In-person QR invites (`0x11`), copied links (`0x12`), in-person QR re-seeds (`0x13`), and 32-byte add-device vouch QRs (`0x14`) establish a 256-bit post-quantum PSK root (`CK_e`) stored in IndexedDB (`psks` store, coordinated across tabs with `navigator.locks`, transactional Compare-And-Swap, and `BroadcastChannel`). On `"bashboard-v4"` DataChannels, every post-hello frame (`bind`, `pending`, `ready`, `all`, `req`, `res`, `cont`, `add-device`, and Layer A/B ratchet control frames) uses binary AES-256-GCM framing with directional 96-bit counter nonces, RAM-only traffic rekeying, two-phase `CK_e` checkpoints, ephemeral per-call DTLS certificates, and fail-closed `pq_mode` downgrade pinning.
+
+The HNDL (harvest-now-decrypt-later) guarantee requires the PSK to remain secret:
+establish or re-seed it with an in-person QR or another confidential channel.
+A copied link exposes its PSK to anyone who can read that link; comparing safety
+codes authenticates a peer but cannot restore secrecy to a leaked PSK. Legacy
+v3 / BB1 paths remain available and do not automatically become PQ channels.
+
+**v0.2.0 roadmap:** Mode 2 remote KEM and `SLH-DSA-SHA2` identity/release signing
+are planned, not shipped. Device/owner signing identities remain classical in
+3.0.0. Mode 1 protects PSK-established transport; it does not protect a compromised
+browser, publishing origin or endpoint.
 
 ## What you see
 
@@ -115,11 +130,15 @@ On a phone, "Add to home screen" gives the loader an icon of its own.
 - **The publisher of this page.** A browser runs whatever this address serves, so whoever
   can change this repository (or the DNS name `loader.bashboard.org`, which points at its
   GitHub Pages site) could change the loader. That is why it is small, why its file
-  hashes are listed below, and why each owner's machine fetches the live loader once a
-  day and compares it with the hashes the owner accepted; a change shows on the owner's
-  board.
-- **The first key exchange, until you compare the code.** The first time you connect to
-  an owner, the loader learns their key from the rendezvous and pins it. A rendezvous that
+  hashes are listed below. `bashboard-link` probes the live origin on a jittered
+  schedule and on demand against Bashboard's reviewed `link/loader.json`. The
+  sensitive owner-lease policy is tri-state `ok` / `mismatch` / `unknown`, failing
+  closed on mismatch or unknown. Pins detect global tampering; a targeted split-view
+  can still serve different code to one browser. SRI protects the referenced JS/CSS
+  relative to `index.html`; a compromised publisher can replace both HTML and SRI.
+- **First contact on a legacy BB1 path, until you compare the code.** The sealed
+  invite carries the owner key through the rendezvous; acceptance pins it. v4 QR
+  paths instead carry the owner key and PSK out of band. A rendezvous that
   lied could hand you a key of its own; comparing the safety code with the owner is what
   catches that. After that, every connection must be signed by the pinned key, and
   anything else is a loud error: "this owner's key changed, or someone tampered with the
@@ -127,20 +146,23 @@ On a phone, "Add to home screen" gives the loader an icon of its own.
   machine has proved its key is shown as only that ("the connection ended before … proved
   itself"), never as the owner's word: the owner always proves itself first.
 - **Not the rendezvous** (`dash.bashboard.org`). It introduces you to owners and passes
-  on the WebRTC connection set-up, and it sees who shares with whom, project names, when
+  on the WebRTC connection set-up, and it sees opaque account/project ids, who connects to whom, when
   you connect and from which IP address. It never sees a board, a note or a chat line, and
-  it can't take part in a connection: both ends sign the DTLS fingerprints they actually
-  negotiated with their long-term keys, before a single request. It can stop working.
+  it can't take part in a connection: v3 binds both negotiated DTLS fingerprints with pinned device signatures;
+  v4 additionally authenticates and encrypts post-hello frames with the PSK-derived
+  keys, before a single board request. It can stop working.
 - **Not the boards.** Each board runs in its own sandboxed frame with an opaque origin:
   it can't read the loader's storage (your keys, your pins, your session), can't reach
-  another owner's board, and can reach nothing on the network. It talks only to the
+  another owner's board. Its CSP blocks fetch/WebSocket; WebRTC and self-navigation
+  remain browser sandbox limits, described below. It talks only to the
   loader, which sends its requests down that owner's connection and no other, and only
   the requests a board needs.
 
 Your device key is made in this browser with WebCrypto as non-extractable (Ed25519 where
 the browser has it, else ECDSA P-256): the loader can sign with it, but nothing can read
-it out, the loader included. It, the DTLS certificate, your session and your pins live in
-this browser's IndexedDB for this site. The session token is never put in a URL or
+it out, the loader included. The device key, session and pins live in this origin's IndexedDB. v4 roots
+live in its separate `psks` store; each call generates a fresh ephemeral DTLS
+certificate rather than reusing a persisted identity certificate. The session token is never put in a URL or
 logged.
 
 ## The files and their hashes
@@ -202,7 +224,7 @@ what the sandbox guarantees is that it can't reach yours, or another owner's.
 ## The loader and the board: the frame protocol (v1)
 
 A board finds `window.DASH_LOADER` when it runs inside the loader (the frame protocol is
-still v1; the guest channel behind it is v3):
+still v1; the channel behind it is legacy v3 or Unified FSR-v4 Mode 1):
 
 ```js
 DASH_LOADER = { v: 1, ownerName: "ann", project: "demo", user: "bo",
@@ -379,7 +401,46 @@ changes `VERSION` in `sw.js`; the browser then installs the new files all at onc
 2. Check that the hashes above match the files in this repository, and that the ones
    under **About the loader** match them in your browser.
 3. Check `index.html`'s SRI attributes: `openssl dgst -sha256 -binary loader.js | base64`.
-4. The owners' machines check the live site daily against the hashes their owner accepted.
+4. Run Bashboard's `python3 tests/check.py --suite loader-pin --loader /path/to/bashboard-loader`
+   to compare every pinned file with `link/loader.json`. This is a local checkout
+   comparison, not a live-origin probe. Use `bashboard link status` and the
+   on-demand loader check for the live origin; investigate mismatch/unknown rather
+   than accepting changed pins blindly.
+
+## Self-hosting
+
+Use a dedicated HTTPS static origin: its publisher is part of the trusted computing
+base. No server-side loader code or build step is needed. For your own rendezvous:
+
+1. Clone [this repository](https://github.com/7db9a/bashboard-loader) and a matching
+   [Bashboard checkout](https://github.com/7db9a/bashboard). Review the release and pins.
+2. Change `const DASH` in `loader.js` to your rendezvous HTTPS origin. Update
+   `index.html`'s `connect-src` CSP to allow that origin and its `wss://` equivalent.
+   There is deliberately no runtime query parameter for redirecting signaling.
+3. Configure Bashboard's rendezvous endpoints as in the
+   [self-hosting guide](https://github.com/7db9a/bashboard/blob/main/docs/self-hosting.md).
+   Regenerate the JS/CSS SRI, README hash table and Bashboard pin together:
+   ```sh
+   python3 -I tools/hashes.py --pin /path/to/bashboard/link/loader.json
+   ```
+   The helper writes the canonical hosted URL; **after** running it, set `url` in
+   your fork's `link/loader.json` to your own HTTPS static origin. For owner
+   Passkeys, also configure `BASHBOARD_OWNER_RP_ID` / `BASHBOARD_OWNER_ORIGIN`.
+   Rebuild/restart your fork's link helper so it embeds the accepted pin.
+   This changes pinned runtime bytes: review and commit both repositories together.
+   It is needed for a modified fork, not for documentation-only changes.
+4. Serve the directory on GitHub Pages or Cloudflare Pages (no build), or with
+   Caddy/Nginx static hosting over HTTPS. Keep `frame.html`'s own restrictive CSP;
+   do not add `allow-same-origin` or inject analytics/scripts. Allow the new loader
+   origin in the rendezvous `-origins` configuration.
+5. Verify the pin against the served release, exercise invites and owner step-up,
+   and follow the [loader operations checklist](https://github.com/7db9a/bashboard/blob/main/docs/loader-ops-checklist.md)
+   for DNS, publishing, monitoring and recovery. A new WebAuthn RP origin needs
+   appropriate enrollment; existing origin-scoped browser storage does not move.
+
+For local-only development, loopback HTTP is a secure-context exception. Use the
+rewritten-copy instructions below; do not weaken production CSP or republish a
+local-test loader under the production pin.
 
 ## Testing it
 
