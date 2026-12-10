@@ -191,6 +191,21 @@
       // allowedAll vs allowed for /api/plane/...
       eq("allowedAll allows /api/plane", allowedAll("GET", "/api/plane") && allowedAll("POST", "/api/plane/drafts/abc/approve") && allowedAll("DELETE", "/api/plane/drafts/abc"), true);
       eq("allowed refuses /api/plane", allowed("demo", "GET", "/api/plane") || allowed("demo", "POST", "/api/plane/drafts/abc/approve"), false);
+      const planeRemoteActions = [
+        "/api/plane/servers/lab/all/manager",
+        "/api/plane/boards/demo/manager",
+        "/api/plane/boards/demo/kickoff",
+        "/api/plane/boards/demo/land",
+        "/api/plane/boards/demo/pause",
+        "/api/plane/boards/demo/continue",
+        "/api/plane/boards/demo/skip",
+      ];
+      eq("allowedAll allows all 7 remote plane owner action POST routes", planeRemoteActions.every(p => allowedAll("POST", p)), true);
+      eq("allowedAll refuses GET/DELETE on remote plane owner action routes", planeRemoteActions.every(p => !allowedAll("GET", p) && !allowedAll("DELETE", p)), true);
+      eq("allowedAll refuses non-allowlisted plane mutations",
+        !allowedAll("POST", "/api/plane/servers/lab/all/kickoff") && !allowedAll("POST", "/api/plane/boards/demo/merge")
+        && !allowedAll("POST", "/api/plane/boards/demo/lander") && !allowedAll("POST", "/api/plane/code"), true);
+      eq("allowed (per-board) refuses all 7 remote plane owner action POST routes", planeRemoteActions.every(p => !allowed("demo", "POST", p)), true);
     }
 
     // Unified FSR-v4 Mode 1 KAT parity (matches link/proto/testdata/unified-fsr-v4-kat.json byte-for-byte).

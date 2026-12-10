@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -3536,7 +3536,15 @@ function allowedAll(method, path) {
     || is("api", "p", "*", "pause") || is("api", "p", "*", "continue")
     || is("api", "p", "*", "owner", "challenge") || is("api", "p", "*", "owner", "stepup")
     || is("api", "plane", "drafts", "*", "approve")
-    || is("api", "plane", "servers", "*", "all", "chat") || is("api", "plane", "boards", "*", "chat")
+    || is("api", "plane", "servers", "*", "all", "chat")
+    || is("api", "plane", "servers", "*", "all", "manager")
+    || is("api", "plane", "boards", "*", "chat")
+    || is("api", "plane", "boards", "*", "manager")
+    || is("api", "plane", "boards", "*", "kickoff")
+    || is("api", "plane", "boards", "*", "land")
+    || is("api", "plane", "boards", "*", "pause")
+    || is("api", "plane", "boards", "*", "continue")
+    || is("api", "plane", "boards", "*", "skip")
     || is("api", "plane", "servers", "*", "all", "owner", "stepup") || is("api", "plane", "boards", "*", "owner", "stepup");
   return method === "DELETE" && (is("api", "p", "*", "notes", "*") || is("api", "plane", "drafts", "*"));
 }
