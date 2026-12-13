@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.1.1";
+const VERSION = "3.1.2";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
