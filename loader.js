@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.1.0";
+const VERSION = "3.1.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -832,11 +832,15 @@ function pskNotify(msg) {
   if (pskBC) try { pskBC.postMessage(msg); } catch {}
 }
 async function loadPskMeta() {
-  pskMeta.clear();
-  const rows = (await dbAll("psks").catch(() => [])) || [];
+  const rows = await dbAll("psks").catch(() => null);
+  if (!Array.isArray(rows)) return;
+  const next = new Map();
   for (const r of rows) {
-    if (r && r.ownerID) pskMeta.set(r.ownerID, { epoch: r.epoch, authTier: r.authTier || "", pqMode: r.pqMode || V4_PQ_MODE_PSK, pqSuite: r.pqSuite || V4_PQ_SUITE_PSK_V1 });
+    if (r && r.ownerID) next.set(r.ownerID, { epoch: r.epoch, authTier: r.authTier || "", pqMode: r.pqMode || V4_PQ_MODE_PSK, pqSuite: r.pqSuite || V4_PQ_SUITE_PSK_V1 });
   }
+  // Atomically replace pskMeta synchronously after the await so shields never flash Legacy v3.
+  for (const k of [...pskMeta.keys()]) if (!next.has(k)) pskMeta.delete(k);
+  for (const [k, v] of next) pskMeta.set(k, v);
 }
 async function pskGet(ownerID) {
   return withPskLock(ownerID, () => dbGet("psks", ownerID));
@@ -1608,60 +1612,241 @@ async function handleEnroll(f) {
 }
 
 // ---------------------------------------------------------------- the rendezvous
-class Failure extends Error { constructor(code, rv) { super(code); this.code = code; this.rv = rv; } }
-async function refreshSession() {
-  if (!session) throw new Failure("unauthorized");
-  const ch = await fetch(DASH + "/v2/auth/challenge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: session.id }), credentials: "omit", cache: "no-store" });
-  const j = await ch.json().catch(() => ({}));
-  if (!ch.ok || !j.challenge) throw new Failure(j.error || "network");
-  const sig = await sign(device, join("bashboard-signin-v3", session.id, j.challenge));
-  const r = await fetch(DASH + "/v2/auth", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", cache: "no-store",
-    body: JSON.stringify({ id: session.id, alg: device.alg, key: device.key, challenge: j.challenge, sig }) });
-  const out = await r.json().catch(() => ({}));
-  if (!r.ok || !out.token) throw new Failure(out.error || "unauthorized");
-  session = { id: out.id, token: out.token, expires: out.expires };
-  await dbPut("kv", "session", session);
+const BG_GRACE_MS = 45000;
+const BG_WEBAUTHN_GRACE_MS = 120000;
+const WAKE_PING_TIMEOUT_MS = 3000;
+const ICE_EMPTY_TIMEOUT_MS = 8000;
+const SETUP_TIMEOUT_MS = 25000;
+const AUTO_RELOAD_KEY = "bb-auto-reload";
+const AUTO_RELOAD_SHORT_MS = 5 * 60 * 1000;
+const AUTO_RELOAD_LONG_MS = 30 * 60 * 1000;
+const AUTO_RELOAD_LONG_MAX = 2;
+const ICE_WEDGED_CODES = new Set(["ice-empty", "no-route"]);
+const isHidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+
+function parseRetryAfter(headerVal, bodyRetryAfter, now = Date.now()) {
+  if (typeof bodyRetryAfter === "number" && Number.isFinite(bodyRetryAfter) && bodyRetryAfter > 0) {
+    return Math.min(300, Math.max(1, Math.ceil(bodyRetryAfter)));
+  }
+  if (typeof headerVal === "string" && headerVal.trim()) {
+    const trimmed = headerVal.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const sec = Number(trimmed);
+      if (sec > 0) return Math.min(300, Math.max(1, sec));
+    }
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+      const diff = Math.ceil((dateMs - now) / 1000);
+      if (diff > 0) return Math.min(300, Math.max(1, diff));
+    }
+  }
+  return 0;
 }
+
+function jitterMs(ms, factor = 0.25, randFn = Math.random) {
+  const base = Math.max(0, Number(ms) || 0);
+  const delta = (randFn() * 2 - 1) * factor;
+  return Math.max(0, Math.round(base * (1 + delta)));
+}
+
+function isTransientAuthError(e) {
+  if (!e) return true;
+  if (e.transient) return true;
+  const st = Number(e.status || 0);
+  if (st === 429 || st === 408 || st >= 500) return true;
+  const c = String(e.code || "");
+  return c === "rate-limited" || c === "network" || c === "busy" || c === "store" || c === "unavailable"
+    || /^http-5\d\d$/.test(c) || c === "http-429";
+}
+
+class Failure extends Error {
+  constructor(code, rv, extra = null) {
+    super(code);
+    this.code = code;
+    this.rv = !!rv;
+    if (extra && typeof extra === "object") {
+      if (extra.status !== undefined) this.status = extra.status;
+      if (extra.retryAfter !== undefined) this.retryAfter = extra.retryAfter;
+      if (extra.transient !== undefined) this.transient = !!extra.transient;
+    }
+  }
+}
+
+function httpFailure(res, json, fallbackCode = "network") {
+  const status = res ? Number(res.status || 0) : 0;
+  const retryAfter = parseRetryAfter(res && res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : null, json && json.retry_after);
+  const code = (json && json.error)
+    || (status === 429 ? "rate-limited" : status >= 500 ? "store" : status === 401 ? "unauthorized" : fallbackCode || ("http-" + status));
+  const transient = status === 0 || status === 429 || status === 408 || status >= 500
+    || code === "rate-limited" || code === "busy" || code === "store" || code === "network";
+  return new Failure(code, status > 0, { status, retryAfter, transient });
+}
+
+let sessionRefreshLocalLock = Promise.resolve();
+function withSessionRefreshLock(fn) {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("bb-session-refresh", fn);
+  }
+  const next = sessionRefreshLocalLock.catch(() => {}).then(fn);
+  sessionRefreshLocalLock = next.catch(() => {});
+  return next;
+}
+
+async function refreshSession(staleToken = session && session.token) {
+  if (!session) throw new Failure("unauthorized");
+  return withSessionRefreshLock(async () => {
+    if (!session) throw new Failure("unauthorized");
+    const latest = await dbGet("kv", "session").catch(() => null);
+    if (latest && latest.id === session.id && latest.token && latest.token !== staleToken &&
+        latest.expires && Date.parse(latest.expires) > Date.now() + 60000) {
+      session = latest;
+      return session;
+    }
+    if (!device) {
+      const savedDev = await dbGet("kv", "device").catch(() => null);
+      if (!savedDev) throw new Failure("unauthorized", false, { status: 401, transient: false });
+      device = savedDev;
+      device.id = await accountID(device.alg, device.key);
+    }
+    let ch;
+    try {
+      ch = await fetch(DASH + "/v2/auth/challenge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: session.id }), credentials: "omit", cache: "no-store" });
+    } catch {
+      throw new Failure("network", false, { status: 0, transient: true });
+    }
+    const j = await ch.json().catch(() => ({}));
+    if (!ch.ok || !j.challenge) throw httpFailure(ch, j, "network");
+    const sig = await sign(device, join("bashboard-signin-v3", session.id, j.challenge));
+    let r;
+    try {
+      r = await fetch(DASH + "/v2/auth", { method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", cache: "no-store",
+        body: JSON.stringify({ id: session.id, alg: device.alg, key: device.key, challenge: j.challenge, sig }) });
+    } catch {
+      throw new Failure("network", false, { status: 0, transient: true });
+    }
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok || !out.token) throw httpFailure(r, out, "unauthorized");
+    session = { id: out.id, token: out.token, expires: out.expires };
+    await dbPut("kv", "session", session);
+    return session;
+  });
+}
+
 async function rv(method, path, body, retry = true) {
   const headers = { "Content-Type": "application/json" };
+  const sentToken = session ? session.token : null;
   if (session) headers.Authorization = "Bearer " + session.token;
   let r;
   try { r = await fetch(DASH + path, { method, headers, body: body && JSON.stringify(body), credentials: "omit", cache: "no-store" }); }
-  catch { throw new Failure("network"); }
+  catch { throw new Failure("network", false, { status: 0, transient: true }); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && retry && session) {
-    try { await refreshSession(); } catch { signedOut(); throw new Failure("unauthorized"); }
+    try { await refreshSession(sentToken); }
+    catch (e) {
+      if (isTransientAuthError(e)) throw e;
+      signedOut();
+      throw new Failure("unauthorized");
+    }
     return rv(method, path, body, false);
   }
   if (r.status === 401 && j.error === "unauthorized" && session) signedOut();
-  if (!r.ok) throw new Failure(j.error || "http-" + r.status, true);
+  if (!r.ok) throw httpFailure(r, j);
   return j;
 }
 
 let ws = null, wsReady = null, wsWait = 1000, wsNext = 0, offerSeq = 0;
+let lastWsPongAt = 0, wakeSeq = 0, wakePingPending = null;
+let bgPaused = false, bgGraceTimer = null, hiddenAt = 0, deferredStartOnline = false;
+let wakeStaggerTimer = null, lastPeerWakeAt = 0;
 const calls = new Map(), offers = new Map(), late = new Set();
-function signal() {
+
+function clearWakePing() {
+  if (wakePingPending) { clearTimeout(wakePingPending.timer); wakePingPending = null; }
+}
+function wsHealthyRecently(now = Date.now()) {
+  return Boolean(lineConnected && ws && ws.readyState === 1 && lastWsPongAt > 0 && now - lastWsPongAt < 30000);
+}
+function forceReopenWs(reason = "wake-ping-timeout") {
+  clearWakePing();
+  const s = ws;
+  ws = wsReady = null;
+  wsNext = 0;
+  if (s) {
+    try { s.onclose = s.onmessage = s.onopen = null; } catch {}
+    try { s.close(1000, reason); } catch {}
+  }
+  if (!session) return;
+  lineUp(false);
+  for (const o of offers.values()) o.no(new Failure("signaling"));
+  for (const ch of [...calls.values()]) ch.lineDropped();
+  if (!isHidden() && !bgPaused) signal().catch(() => {});
+}
+function probeWsLiveness(timeoutMs = WAKE_PING_TIMEOUT_MS) {
+  const s = ws;
+  if (!s || s.readyState !== 1) return false;
+  if (wakePingPending && wakePingPending.ws === s) return true;
+  clearWakePing();
+  const id = "wake-" + ++wakeSeq;
+  try {
+    s.send(JSON.stringify({ type: "ping", id }));
+  } catch {
+    forceReopenWs("wake-ping-send-failed");
+    return false;
+  }
+  const timer = setTimeout(() => {
+    if (wakePingPending && wakePingPending.id === id && ws === s) {
+      forceReopenWs("wake-ping-timeout");
+    }
+  }, timeoutMs);
+  wakePingPending = { id, timer, ws: s };
+  return true;
+}
+
+function signal(opts = null) {
+  const allowHidden = Boolean(opts && opts.allowHidden);
+  if (!allowHidden && (isHidden() || bgPaused)) return Promise.reject(new Failure("background"));
   const mine = session;
   wsReady ||= new Promise(ok => setTimeout(ok, Math.max(0, wsNext - Date.now())))
-    .then(() => mine && session === mine ? socket() : Promise.reject(new Failure("network")));
+    .then(() => {
+      if (!mine || session !== mine) return Promise.reject(new Failure("network"));
+      if (!allowHidden && (isHidden() || bgPaused)) { wsReady = null; return Promise.reject(new Failure("background")); }
+      return socket();
+    });
   return wsReady;
 }
 function socket() {
   return new Promise((ok, no) => {
     const s = ws = new WebSocket(DASH.replace(/^http/, "ws") + "/v2/ws");
-    let full = false;
+    let full = false, rateLimitedSec = 0;
     s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 2, token: session.token, role: "guest" }));
     s.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); }
+      if (m.type === "ready") { wsWait = 1000; lastWsPongAt = Date.now(); lineUp(true); ok(s); showInvites(); queue.pump(); }
+      else if (m.type === "pong") {
+        lastWsPongAt = Date.now();
+        if (wakePingPending && wakePingPending.ws === s && (!m.id || wakePingPending.id === m.id)) clearWakePing();
+      }
       else if (m.type === "invite" || m.type === "routing-removed") { qrNoteSignal(m); showInvites(); }
       else if (m.type === "offer-sent" && offers.has(m.id)) offers.get(m.id).ok(m.call);
       else if (m.type === "offer-sent" && late.delete(m.id)) s.send(JSON.stringify({ type: "bye", call: m.call, reason: "hangup" }));
-      else if (m.type === "error" && offers.has(m.id)) offers.get(m.id).no(new Failure(m.code, true));
-      else if (m.type === "error" && m.code === "too-many-sockets") full = true;
+      else if (m.type === "error" && offers.has(m.id)) {
+        const ra = parseRetryAfter(null, m.retry_after);
+        if (m.code === "rate-limited" && ra > rateLimitedSec) rateLimitedSec = ra;
+        offers.get(m.id).no(new Failure(m.code, true, { retryAfter: ra }));
+      }
+      else if (m.type === "error" && m.code === "too-many-sockets") {
+        full = true;
+        const ra = parseRetryAfter(null, m.retry_after);
+        if (ra > rateLimitedSec) rateLimitedSec = ra;
+      }
+      else if (m.type === "error" && m.code === "rate-limited") {
+        const ra = parseRetryAfter(null, m.retry_after);
+        if (ra > rateLimitedSec) rateLimitedSec = ra;
+      }
       else if (calls.has(m.call)) calls.get(m.call).signaled(m);
     };
     s.onclose = e => {
+      if (wakePingPending && wakePingPending.ws === s) clearWakePing();
       if (ws !== s) return no(new Failure("network"));
       ws = wsReady = null;
       no(new Failure("network"));
@@ -1670,22 +1855,74 @@ function socket() {
       lineUp(false);
       for (const o of offers.values()) o.no(new Failure("signaling"));
       for (const ch of [...calls.values()]) ch.lineDropped();
+      const wasRateLimited = e.code === 1008 || rateLimitedSec > 0;
       wsWait = Math.min(wsWait * 2, 60000);
-      if (full) wsWait = Math.max(wsWait, 30000);
-      wsNext = Date.now() + wsWait;
-      signal().catch(() => {});
+      if (wasRateLimited) wsWait = Math.max(wsWait, 5000, rateLimitedSec * 1000);
+      if (full) wsWait = Math.max(wsWait, 30000, rateLimitedSec * 1000);
+      let delay = jitterMs(wsWait, 0.25);
+      if (wasRateLimited) delay = Math.max(5000, rateLimitedSec * 1000, delay);
+      if (full) delay = Math.max(30000, rateLimitedSec * 1000, delay);
+      wsNext = Date.now() + delay;
+      if (!isHidden() && !bgPaused) signal().catch(() => {});
     };
   });
 }
 const sendSignal = m => ws && ws.readyState === 1 && ws.send(JSON.stringify(m));
 
 // ---------------------------------------------------------------- one channel to an owner
+function classifyIceCandidate(cand) {
+  const s = typeof cand === "string" ? cand : (cand && typeof cand.candidate === "string" ? cand.candidate : "");
+  if (!s || !s.trim()) return { empty: true, usable: false, mdns: false, relay: false, type: "" };
+  const typMatch = /\btyp\s+([a-z0-9]+)/i.exec(s);
+  const type = typMatch ? typMatch[1].toLowerCase() : "";
+  const parts = s.trim().split(/\s+/);
+  const host = parts.length >= 5 ? parts[4].toLowerCase() : "";
+  const mdns = host.endsWith(".local");
+  const relay = type === "relay";
+  const usable = Boolean(host && !mdns);
+  return { empty: false, usable, mdns, relay, type };
+}
+
+function readAutoReloadLog(storage = typeof sessionStorage !== "undefined" ? sessionStorage : null, now = Date.now()) {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(AUTO_RELOAD_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(t => typeof t === "number" && Number.isFinite(t) && t <= now + 60000 && now - t < AUTO_RELOAD_LONG_MS);
+  } catch { return []; }
+}
+function canAutoReload(storage = typeof sessionStorage !== "undefined" ? sessionStorage : null, now = Date.now()) {
+  const log = readAutoReloadLog(storage, now);
+  if (log.length >= AUTO_RELOAD_LONG_MAX) return false;
+  if (log.some(t => now - t < AUTO_RELOAD_SHORT_MS)) return false;
+  return true;
+}
+function recordAutoReload(storage = typeof sessionStorage !== "undefined" ? sessionStorage : null, now = Date.now()) {
+  const log = readAutoReloadLog(storage, now);
+  log.push(now);
+  try { if (storage) storage.setItem(AUTO_RELOAD_KEY, JSON.stringify(log)); } catch {}
+  return log;
+}
+function shouldTriggerAutoReload({ code, relayOnly, gotAnswer, visible, online, wsHealthy, ownerPendingActive, iceStreak, storage, now }) {
+  if (!visible || !online || !wsHealthy || ownerPendingActive) return { ok: false, reason: "env" };
+  if (!ICE_WEDGED_CODES.has(code)) return { ok: false, reason: "code" };
+  if (code === "no-route" && !gotAnswer) return { ok: false, reason: "no-answer" };
+  if (!relayOnly || iceStreak < 2) return { ok: false, reason: "streak" };
+  if (!canAutoReload(storage, now)) return { ok: false, reason: "budget" };
+  return { ok: true, reason: "reload" };
+}
+function performSafeReload() {
+  location.replace(location.pathname + location.search);
+}
+
 const KNOWN = new Set(["hello", "bind", "ready", "pending", "error", "res", "cont", "device-added", "all",
   "rekey", "ratchet_prepare", "ratchet_commit",
   "term-opened", "term-data", "term-close", "term-err"]);
 const ALARM_CODES = new Set(["owner-key", "key-changed", "pq-downgrade", "unsupported-pq", "no-psk"]);
 const LOST = { rendezvous: "signaling", answer: "no-answer", route: "no-route", handshake: "handshake", up: "dropped" };
-const ENDS = new Set(["removed", "hangup", "too-many-calls"]);
+const ENDS = new Set(["removed", "hangup", "too-many-calls", "superseded"]);
 class Channel {
   constructor(board) {
     Object.assign(this, {
@@ -1694,11 +1931,13 @@ class Channel {
       isV4: false, v4: null, pskEpoch: 0, pqMode: "", pqSuite: "", _initCK: null,
       sending: false, sendPaused: false, pendingRatchet: null,
       rekeyIntervalMs: V4_REKEY_INTERVAL_MS, rekeyBytes: V4_REKEY_BYTES, rekeyFrames: V4_REKEY_FRAMES,
+      iceStats: { total: 0, usable: 0, relay: 0, mdns: 0 }, relayOnly: false, gotAnswer: false, iceEmptyTimer: null,
     });
     this.settled = new Promise(ok => this.settle = ok);
   }
-  async open() {
+  async open(opts = null) {
     const { ownerID, projectID } = this.board;
+    const allowHidden = Boolean(opts && opts.allowHidden);
     const [pin, psk] = await Promise.all([dbGet("pins", pinKey(ownerID)), pskGet(ownerID)]);
     const pinnedPQ = !!(pin && (pin.pqMode || (pin.minV && pin.minV >= 4)));
     if (pinnedPQ && !psk) return this.end("no-psk");
@@ -1715,25 +1954,59 @@ class Channel {
         return this.end("no-psk");
       }
     }
-    const [s, turn, cert] = await Promise.all([signal(), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
+    const [s, turn, cert] = await Promise.all([signal({ allowHidden }), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
     if (this.over) return;
-    const pc = this.pc = new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert] });
+    this.relayOnly = Boolean(this.board._nextRelayOnly);
+    const pc = this.pc = this.relayOnly
+      ? new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert], iceTransportPolicy: "relay" })
+      : new RTCPeerConnection({ iceServers: turn.ice_servers, certificates: [cert] });
     const dc = this.dc = pc.createDataChannel(this.isV4 ? "bashboard-v4" : "bashboard-v3");
     if (this.isV4) dc.binaryType = "arraybuffer";
     this.nonce = b64(crypto.getRandomValues(new Uint8Array(32)));
-    pc.onicecandidate = e => this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
-    pc.oniceconnectionstatechange = () => /connected|completed/.test(pc.iceConnectionState) && this.phase === "route" && (this.phase = "handshake");
+    const checkIceEmpty = () => {
+      if (!this.over && !this.dcOpen && this.iceStats.usable === 0) this.end("ice-empty");
+    };
+    pc.onicecandidate = e => {
+      if (e.candidate) {
+        const cls = classifyIceCandidate(e.candidate);
+        if (!cls.empty) {
+          this.iceStats.total++;
+          if (cls.usable) {
+            this.iceStats.usable++;
+            if (this.iceEmptyTimer) { clearTimeout(this.iceEmptyTimer); this.iceEmptyTimer = null; }
+          }
+          if (cls.relay) this.iceStats.relay++;
+          if (cls.mdns) this.iceStats.mdns++;
+        }
+      }
+      this.sig({ type: "ice", candidate: e.candidate ? e.candidate.toJSON() : null });
+      if (!e.candidate) checkIceEmpty();
+    };
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === "complete") checkIceEmpty();
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (/connected|completed/.test(pc.iceConnectionState) && this.phase === "route") this.phase = "handshake";
+      else if (pc.iceConnectionState === "failed") this.lost();
+    };
     pc.onconnectionstatechange = () => pc.connectionState === "failed" && this.lost();
     pc.ondatachannel = e => { e.channel.close(); this.end("bad-frame", true); };
     dc.bufferedAmountLowThreshold = LOW_WATER;
     dc.onbufferedamountlow = () => this.drainOut();
-    dc.onopen = () => { this.dcOpen = true; this.hello(); this.drainOut(); };
+    dc.onopen = () => {
+      this.dcOpen = true;
+      if (this.iceEmptyTimer) { clearTimeout(this.iceEmptyTimer); this.iceEmptyTimer = null; }
+      this.hello(); this.drainOut();
+    };
     const then = f => { this.chain = this.chain.then(f).catch(() => this.end("bad-frame", true)); };
     dc.onclose = () => then(() => this.lost());
     dc.onmessage = e => then(() => this.frame(e.data));
     this.later = then;
     await pc.setLocalDescription(await pc.createOffer());
     if (this.over) return;
+    if (this.iceStats.usable === 0) {
+      this.iceEmptyTimer = setTimeout(() => { this.iceEmptyTimer = null; checkIceEmpty(); }, ICE_EMPTY_TIMEOUT_MS);
+    }
     if (s.readyState !== 1) throw new Failure("signaling");
     const id = "o" + ++offerSeq;
     try {
@@ -1746,7 +2019,7 @@ class Channel {
     calls.set(this.call, this);
     this.phase = "answer";
     this.early.splice(0).forEach(m => this.sig(m));
-    this.timer = setTimeout(() => this.state || this.lost(), 45000);
+    this.timer = setTimeout(() => this.state || this.lost(), SETUP_TIMEOUT_MS);
   }
   sig(m) { if (this.call) this.forgot || sendSignal({ ...m, call: this.call }); else this.early.push(m); }
   lost() { this.end(LOST[this.phase]); }
@@ -1754,6 +2027,7 @@ class Channel {
   lineDropped() { this.forget(); if (!this.dcOpen) this.end("signaling"); }
   async signaled(m) {
     if (m.type === "answer" && !this.pc.remoteDescription) {
+      this.gotAnswer = true;
       this.phase = "route";
       await this.pc.setRemoteDescription(m.sdp).catch(() => this.end("handshake"));
       this.ice.splice(0).forEach(c => this.pc.addIceCandidate(c).catch(() => {}));
@@ -1762,10 +2036,17 @@ class Channel {
     } else if (m.type === "bye") {
       this.forget();
       if (this.dcOpen && !ENDS.has(m.reason)) return;
-      const code = ["removed", "too-many-calls"].includes(m.reason) ? m.reason : this.dcOpen ? "dropped"
+      const code = ["removed", "too-many-calls", "superseded"].includes(m.reason) ? m.reason : this.dcOpen ? "dropped"
         : m.reason === "peer-gone" ? "owner-gone" : m.reason === "hangup" ? "owner-refused" : LOST[this.phase];
-      setTimeout(() => this.later(() => this.end(code)), 1000);
-    } else if (m.type === "error" && !this.dcOpen) this.end(m.code, false, true);
+      if (code === "superseded" || !this.dcOpen) {
+        if (this.later) this.later(() => this.end(code));
+        else this.end(code);
+      } else setTimeout(() => (this.later ? this.later(() => this.end(code)) : this.end(code)), 1000);
+    } else if (m.type === "error" && !this.dcOpen) {
+      const ra = parseRetryAfter(null, m.retry_after);
+      if (ra && this.board) this.board._lastRetryAfter = ra;
+      this.end(m.code, false, true);
+    }
   }
   sendControl(f, opts = {}) {
     if (this.over) return;
@@ -2004,12 +2285,23 @@ class Channel {
           return this.end("epoch-stale-retry");
         }
       }
+      if (f.code === "superseded") return this.end("superseded");
       if (ALARM_CODES.has(f.code) || f.code === "epoch-stale" || f.code === "bad-epoch" || f.code === "crypto-error")
         return this.end(f.code);
       return this.end(f.code === "version" ? "version" : "unproven");
     } else if (f.t === "pending" || f.t === "ready") {
       this.state = f.t; this.phase = "up"; clearTimeout(this.timer);
-      if (f.t === "ready") { this.board._epochStaleRetried = false; reseedGrace.delete(this.board.key); }
+      if (this.iceEmptyTimer) { clearTimeout(this.iceEmptyTimer); this.iceEmptyTimer = null; }
+      if (f.t === "ready") {
+        this.board._epochStaleRetried = false;
+        this.board._nextRelayOnly = false;
+        this.board._iceFailStreak = 0;
+        this.board._reloadBudgetSpent = false;
+        this.board.bgPaused = false;
+        this.board.bgDeferred = false;
+        reseedGrace.delete(this.board.key);
+        broadcastTabClaim(this.board);
+      }
       this.settle();
       this.board.update(); this.pump();
     } else if (f.t === "all" && typeof f.project_id === "string" && /^[0-9a-f]{32}$/.test(f.project_id)) {
@@ -2179,9 +2471,10 @@ class Channel {
     this.dataOut.push(JSON.stringify({ t: "term-close", sid, close_code: code || 1000, message: reason || "" }));
     this.drainOut();
   }
-  end(code, tell, rv) {
+  end(code, tell, rv, opts = null) {
     if (this.over) return;
     this.over = true; this.code = code; clearTimeout(this.timer);
+    if (this.iceEmptyTimer) { clearTimeout(this.iceEmptyTimer); this.iceEmptyTimer = null; }
     this.ctrlOut = []; this.dataOut = []; this.sendPaused = false;
     for (const [sid, cb] of this.terms) {
       try { cb({ t: "term-close", sid, close_code: 1006, message: code || "closed" }); } catch {}
@@ -2207,10 +2500,15 @@ class Channel {
       this.v4.poison();
     }
     if (this.call && !this.forgot) { calls.delete(this.call); sendSignal({ type: "bye", call: this.call, reason: "hangup" }); }
-    setTimeout(() => this.pc && this.pc.close(), tell ? 300 : 0);
+    const syncClose = Boolean(opts && opts.sync) || !tell;
+    if (syncClose) {
+      try { if (this.pc) this.pc.close(); } catch {}
+    } else {
+      setTimeout(() => { try { if (this.pc) this.pc.close(); } catch {} }, 300);
+    }
     [...this.wait.values(), ...this.queue].forEach(q => q.no(new Failure(code)));
     this.settle();
-    this.board.gone(code, rv);
+    this.board.gone(code, rv, this);
   }
 }
 
@@ -2316,6 +2614,9 @@ const SAY = {
   "ratchet-timeout": "The post-quantum key checkpoint timed out. Reconnect.",
   "crypto-error": "Post-quantum frame encryption or authentication failed. Reconnect; if this keeps happening, tell @.",
   "pq-required": "Adding a post-quantum device requires an open post-quantum (v4) board connection.",
+  superseded: "Connected in another tab.",
+  background: "Paused while in the background.",
+  "ice-empty": "No network path gathered for @'s machine.",
 };
 const say = (code, owner = "") => (SAY[code] || `Something went wrong (${code}).`).replaceAll("@", owner);
 const boards = new Map();
@@ -2439,8 +2740,9 @@ function ownerCeremony(board, d) {
 // ---------------------------------------------------------------- one board sets up at a time
 const AGAIN = new Set(["dropped", "network", "signaling", "handshake", "no-route", "no-answer", "owner-gone", "owner-refused",
   "owner-offline", "shutdown", "too-many-calls", "rate-limited", "busy", "too-many-sockets", "bind-timeout", "unavailable", "store",
-  "epoch-stale-retry", "ratchet-timeout"]);
+  "epoch-stale-retry", "ratchet-timeout", "ice-empty"]);
 const TRIES = 6;
+let autoReloading = false;
 class Queue {
   constructor(base = 2000) { Object.assign(this, { base, list: [], busy: null, wait: 0, timer: null }); }
   has(b) { return this.busy === b || this.list.includes(b); }
@@ -2453,20 +2755,67 @@ class Queue {
     this.pump();
   }
   async pump() {
-    if (this.busy || this.timer || !this.list.length) return;
+    if (this.busy || this.timer || !this.list.length || autoReloading) return;
+    const nextB = this.list[0];
+    if ((isHidden() || bgPaused) && !nextB._manual) return;
     const b = this.busy = this.list.shift();
-    const code = await b.attempt().catch(e => e.code || "network");
+    const wasManual = Boolean(b._manual);
+    b._manual = false;
+    const code = await b.attempt(wasManual).catch(e => {
+      if (e && e.retryAfter) b._lastRetryAfter = e.retryAfter;
+      return (e && e.code) || "network";
+    });
     this.busy = null;
+    if (autoReloading) return;
     let pause = 0;
-    if (!code) this.wait = b.tries = 0;
-    else if (AGAIN.has(code) && !b.closed) {
-      pause = this.wait = Math.min(Math.max(this.wait * 2, this.base), 30 * this.base);
-      if ((b.tries = (b.tries || 0) + 1) < TRIES) { this.list.push(b); b.retrying(pause); } else b.stuck();
+    if (!code) { this.wait = b.tries = 0; b._lastRetryAfter = 0; }
+    else if (AGAIN.has(code) && !b.closed && !b.hibernated && !b.bgPaused && !b._reloadBudgetSpent && code !== "superseded") {
+      this.wait = Math.min(Math.max(this.wait * 2, this.base), 30 * this.base);
+      pause = jitterMs(this.wait, 0.25);
+      if (code === "rate-limited") pause = Math.max(5000, (b._lastRetryAfter || 0) * 1000, pause);
+      else if (b._lastRetryAfter) pause = Math.max(b._lastRetryAfter * 1000, pause);
+      if ((b.tries = (b.tries || 0) + 1) < TRIES) {
+        if (isHidden() || bgPaused) { b.bgDeferred = true; }
+        else { this.list.push(b); b.retrying(pause); }
+      } else b.stuck();
     }
-    this.timer = setTimeout(() => { this.timer = null; this.pump(); }, pause);
+    if (this.list.length && (!isHidden() || this.list[0]._manual) && !bgPaused) {
+      this.timer = setTimeout(() => { this.timer = null; this.pump(); }, pause);
+    }
   }
 }
 const queue = new Queue();
+
+// Multi-tab lease & wake coordination: ends 2-tab superseded ping-pong and staggers visible sibling wakes.
+const TAB_ID = hex(crypto.getRandomValues(new Uint8Array(8)));
+let tabBC = null;
+function handleTabLeaseMessage(m) {
+  if (!m || typeof m !== "object" || m.tab === TAB_ID) return;
+  if (m.t === "wake") {
+    lastPeerWakeAt = Date.now();
+    return;
+  }
+  if (m.t === "claim" && typeof m.key === "string") {
+    const b = boards.get(m.key);
+    if (b && !b.closed && !b.hibernated && b.code !== "superseded") {
+      b.markSuperseded();
+    }
+  }
+}
+try {
+  if (typeof BroadcastChannel !== "undefined") {
+    tabBC = new BroadcastChannel("bb-tab-lease");
+    tabBC.onmessage = e => handleTabLeaseMessage(e && e.data);
+  }
+} catch {}
+function broadcastTabClaim(board) {
+  if (!tabBC || !board) return;
+  try { tabBC.postMessage({ t: "claim", tab: TAB_ID, key: board.key, ownerID: board.ownerID, projectID: board.projectID, ts: Date.now() }); } catch {}
+}
+function broadcastTabWake() {
+  if (!tabBC) return;
+  try { tabBC.postMessage({ t: "wake", tab: TAB_ID, ts: Date.now() }); } catch {}
+}
 
 class Board {
   constructor(invite) {
@@ -2474,6 +2823,14 @@ class Board {
       project: invite.seal.project_name, via: invite.seal.via, shared: invite.shared, vouchFrom: invite.seal.vouch_from || "", twice: invite.twice });
     this.all = !!(invite.all || invite.seal.project_name === "All boards");
     this.unified = false;
+    this._wasUnified = false;
+    this._nextRelayOnly = false;
+    this._iceFailStreak = 0;
+    this._reloadBudgetSpent = false;
+    this._lastRetryAfter = 0;
+    this.bgPaused = false;
+    this.bgDeferred = false;
+    this._manual = false;
     this.accessTier = this.all ? "all_lease" : ((accepted[invite.owner_id + "/" + invite.project_id] && accepted[invite.owner_id + "/" + invite.project_id].accessTier) || "guest");
     this.hibernated = false;
     this.lastSeen = null;
@@ -2488,28 +2845,92 @@ class Board {
     boards.set(this.key, this); saveOpen();
   }
   reconnect(first) {
-    if (first) this.tries = 0;
+    if (first) {
+      this.tries = 0;
+      this._manual = true;
+      this._nextRelayOnly = false;
+      this._iceFailStreak = 0;
+      this._reloadBudgetSpent = false;
+      this._lastRetryAfter = 0;
+      this.bgPaused = false;
+      this.bgDeferred = false;
+      if (this.code === "superseded") {
+        this.code = null;
+        broadcastTabClaim(this);
+      }
+    }
+    this.status.className = "status";
     if (!this.html && !queue.has(this)) { this.box.replaceChildren(); this.status.textContent = `Waiting to connect to ${this.owner}'s machine…`; }
+    else if (this.html) { this.status.textContent = `Reconnecting to ${this.owner}'s machine…`; }
     queue.add(this, first); renderBoards();
   }
-  async attempt() {
+  takeOver() {
+    this.code = null;
+    this.status.className = "status";
+    this.status.textContent = "";
+    this.box.replaceChildren();
+    broadcastTabClaim(this);
+    this.reconnect(true);
+  }
+  markSuperseded() {
+    if (this.closed) return;
+    queue.drop(this);
+    if (this.ch && !this.ch.over) {
+      this.ch.end("superseded", false, false, { sync: true });
+      return;
+    }
+    this.ch = null;
+    this.code = "superseded";
+    this.renderSuperseded();
+    renderBoards();
+    syncUnified();
+    notifyPlane();
+  }
+  renderSuperseded() {
+    this.el.classList.remove("alarm");
+    if (this.html) {
+      this.box.replaceChildren();
+      this.status.className = "status calm";
+      this.status.replaceChildren(
+        h("span", { className: "status-msg" }, "Connected in another tab — "),
+        h("button", { type: "button", className: "status-act", "data-use-here": "", onclick: () => this.takeOver() }, "Tap to use here"),
+      );
+    } else {
+      this.status.className = "status";
+      this.status.textContent = "";
+      this.box.replaceChildren(
+        h("p", { className: "calm-msg" }, "Connected in another tab"),
+        h("p", { className: "hint" }, "This board is active in another tab of this browser."),
+        h("div", { className: "codebox-acts" },
+          h("button", { type: "button", className: "pill primary", "data-use-here": "", onclick: () => this.takeOver() }, "Tap to use here")),
+      );
+    }
+  }
+  async attempt(allowHidden = false) {
     if (this.closed) return null;
     if (this !== current && channelPool.size >= channelPool.max && !channelPool.has(this.key)) {
       this.hibernate();
       return null;
     }
     this.hibernated = false;
+    this.bgPaused = false;
+    this.bgDeferred = false;
+    this._lastRetryAfter = 0;
     const evicted = channelPool.admit(this.key, current ? current.key : this.key);
     for (const ek of evicted) {
       const eb = boards.get(ek);
       if (eb && eb !== this && eb !== current) eb.hibernate();
     }
+    this.status.className = "status";
     if (!this.html) { this.box.replaceChildren(); this.el.classList.remove("alarm"); this.status.textContent = `Connecting to ${this.owner}'s machine…`; }
     renderBoards();
     this.pin = await dbGet("pins", pinKey(this.ownerID));
     if (!this.pin) { this.gone("owner-key"); return "owner-key"; }
     const ch = this.ch = new Channel(this);
-    ch.open().catch(e => ch.end(e.code || "network", false, e.rv));
+    ch.open({ allowHidden }).catch(e => {
+      if (e && e.retryAfter) this._lastRetryAfter = e.retryAfter;
+      ch.end((e && e.code) || "network", false, e && e.rv);
+    });
     await ch.settled;
     return ch.over ? ch.code : null;
   }
@@ -2543,7 +2964,8 @@ class Board {
     this.box.replaceChildren(); this.update();
   }
   async load(wait = 30000) {
-    if (this.html) { this.status.textContent = ""; notifyPlane(); return renderBoards(); }
+    if (this.html) { this.status.className = "status"; this.status.textContent = ""; notifyPlane(); return renderBoards(); }
+    this.status.className = "status";
     this.status.textContent = "Loading the board…";
     const ch = this.ch;
     let timer;
@@ -2680,6 +3102,7 @@ class Board {
     if (d && d.v === 1 && d.t === "band") {
       this.band = true;
       this.unified = !!d.unified;
+      this._wasUnified = !!d.unified;
       if (current === this) root.classList.add("band");
       syncUnified();
       this.tell();
@@ -2804,7 +3227,8 @@ class Board {
     channelPool.touch(this.key);
     ch.request(d.method, d.path, d.body).then(reply, e => this.port === port && !this.closed && port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
-  gone(code, rv) {
+  gone(code, rv, ch = null) {
+    if (ch && this.ch && this.ch !== ch) return;
     channelPool.remove(this.key);
     this.boots = 0;
     // Replacing an accepted rendezvous invite during a v4 QR re-seed/upgrade emits a
@@ -2814,10 +3238,32 @@ class Board {
       code = "reseed";
     }
     this.code = code; this.rv = rv && code !== "network";
+    if (code === "background") {
+      // Preserve rendered iframe/DOM and unified shell across background grace teardown.
+      this.ch = null;
+      this.bgPaused = true;
+      queue.drop(this);
+      this.status.className = "status";
+      this.status.textContent = "";
+      renderBoards();
+      notifyPlane();
+      return;
+    }
+    if (code === "superseded") {
+      // Calm non-alarming pause: never auto-reconnect, never drop board, keep unified shell.
+      this.ch = null;
+      queue.drop(this);
+      this.renderSuperseded();
+      renderBoards();
+      syncUnified();
+      notifyPlane();
+      return;
+    }
     if (code === "idle" || code === "reseed") {
       this.ch = null;
       this.frameDrop();
       this.html = null;
+      this.status.className = "status";
       this.status.textContent = "";
       this.box.replaceChildren();
       renderBoards();
@@ -2831,7 +3277,57 @@ class Board {
       lastRefusedInvites = Date.now();
       showInvites();
     }
+    const iceCh = ch || this.ch;
+    const isIceRouteFail = code === "ice-empty" || (code === "no-route" && Boolean(iceCh && iceCh.gotAnswer));
+    if (isIceRouteFail && wsHealthyRecently() && !isHidden()) {
+      if (!iceCh || !iceCh.relayOnly) {
+        this._nextRelayOnly = true;
+        this._iceFailStreak = Math.max(1, (this._iceFailStreak || 0) + 1);
+      } else {
+        this._nextRelayOnly = false;
+        this._iceFailStreak = Math.max(2, (this._iceFailStreak || 0) + 1);
+        const decision = shouldTriggerAutoReload({
+          code,
+          relayOnly: true,
+          gotAnswer: Boolean(iceCh && iceCh.gotAnswer),
+          visible: !isHidden(),
+          online: typeof navigator === "undefined" || navigator.onLine !== false,
+          wsHealthy: wsHealthyRecently(),
+          ownerPendingActive: Boolean(ownerPending),
+          iceStreak: this._iceFailStreak,
+        });
+        if (decision.ok) {
+          autoReloading = true;
+          recordAutoReload();
+          queue.drop(this);
+          this.status.className = "status";
+          this.status.textContent = "Refreshing connection…";
+          note("Refreshing connection…", false);
+          renderBoards();
+          setTimeout(() => { teardownForBackground("reload"); performSafeReload(); }, 450);
+          return;
+        }
+        if (decision.reason === "budget") {
+          this._reloadBudgetSpent = true;
+          queue.drop(this);
+          this.say();
+          renderBoards();
+          notifyPlane();
+          return;
+        }
+      }
+    } else if (!isIceRouteFail) {
+      this._nextRelayOnly = false;
+      this._iceFailStreak = 0;
+    }
     const again = AGAIN.has(code);
+    if (again && (isHidden() || bgPaused)) {
+      this.bgDeferred = true;
+      renderBoards();
+      notifyPlane();
+      return;
+    }
+    this.status.className = "status";
     if (again && this.html) this.status.textContent = `${say(code, this.owner)} Reconnecting…`;
     else if (!again || queue.busy !== this) this.say();
     if (again && !queue.has(this)) queue.add(this);
@@ -2841,6 +3337,7 @@ class Board {
   retrying(ms) {
     const s = Math.round(ms / 1000), full = this.code === "too-many-calls";
     if (!this.html) { this.frameDrop(); this.box.replaceChildren(); this.el.classList.remove("alarm"); }
+    this.status.className = "status";
     this.status.textContent = full ? `Waiting for ${this.owner}'s machine to free a slot… (trying again in ${s} s)` : `${say(this.code, this.owner)} Trying again in ${s} s.`;
     renderBoards();
   }
@@ -2848,13 +3345,26 @@ class Board {
   say() {
     const code = this.code, alarm = ALARM_CODES.has(code);
     this.frameDrop(); this.html = null;
+    this.status.className = "status";
     this.status.textContent = "";
     this.el.classList.toggle("alarm", alarm);
+    if (this._reloadBudgetSpent && !alarm) {
+      this.box.replaceChildren(
+        h("p", { className: "calm-msg" }, "Browser connection stuck"),
+        h("p", { className: "hint" }, "WebRTC couldn't establish a route even over the relay. Refresh the page to reset the browser connection, or try reconnecting."),
+        h("div", { className: "codebox-acts" },
+          h("button", { type: "button", className: "pill primary", "data-refresh-page": "", onclick: () => { teardownForBackground("manual-reload"); performSafeReload(); } }, "Refresh page"),
+          h("button", { type: "button", className: "pill", onclick: () => this.reconnect(true) }, "Reconnect")),
+      );
+      syncUnified();
+      return;
+    }
     this.box.replaceChildren(h("p", { className: alarm ? "loud" : "error" }, say(code, this.owner)),
       this.rv ? h("p", { className: "hint" }, "The rendezvous refused the connection: ", h("code", {}, code), ".") : null,
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
       h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
     if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
+    syncUnified();
   }
   async forget(removed = false) {
     const ownerID = this.ownerID;
@@ -2878,6 +3388,8 @@ class Board {
   }
   get word() {
     const ch = this.ch, up = ch && !ch.over;
+    if (this.code === "superseded") return ["", "other tab"];
+    if (this.bgPaused || this.code === "background") return ["", "paused"];
     if (this.html) return up && ch.state === "ready" ? ["on", "open"] : ["", "reconnecting"];
     if (up) return ch.state ? ["you", this.pin && this.pin.matched ? "waiting on " + this.owner : "compare the code"] : ["", "connecting"];
     if (this.hibernated) return ["", "idle"];
@@ -2915,20 +3427,134 @@ addEventListener("message", e => {
   }
   for (const b of boards.values()) if (b.iframe && e.source === b.iframe.contentWindow && e.data && e.data.t === "boot") return b.booted(e);
 });
-function checkBoards() {
-  if (!session) return;
-  sweepIdleChannels();
-  if (!wsReady) signal().catch(() => {});
-  for (const b of boards.values()) {
-    if (b.hibernated) continue;
-    const ch = b.ch;
-    if (ch && !ch.over && ch.pc && (["failed", "closed"].includes(ch.pc.connectionState) || (ch.dcOpen && ch.dc.readyState !== "open"))) ch.lost();
-    else if ((!ch || ch.over) && AGAIN.has(b.code) && !queue.has(b)) b.reconnect();
-  }
+function clearBgGraceTimer() {
+  if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = null; }
 }
-document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && checkBoards());
-addEventListener("pageshow", e => e.persisted && checkBoards());
-addEventListener("online", checkBoards);
+function armBgGraceTimer(graceMs = BG_GRACE_MS, webauthnGraceMs = BG_WEBAUTHN_GRACE_MS) {
+  clearBgGraceTimer();
+  const delay = ownerPending ? webauthnGraceMs : graceMs;
+  bgGraceTimer = setTimeout(() => {
+    bgGraceTimer = null;
+    if (!isHidden()) return;
+    if (ownerPending) {
+      const elapsed = hiddenAt ? Date.now() - hiddenAt : delay;
+      if (elapsed < webauthnGraceMs) {
+        armBgGraceTimer(Math.max(1000, webauthnGraceMs - elapsed), webauthnGraceMs);
+        return;
+      }
+    }
+    teardownForBackground("background");
+  }, delay);
+}
+function teardownForBackground(reason = "background") {
+  clearBgGraceTimer();
+  clearWakePing();
+  if (wakeStaggerTimer) { clearTimeout(wakeStaggerTimer); wakeStaggerTimer = null; }
+  bgPaused = true;
+  queue.clear();
+  for (const b of boards.values()) {
+    if (b.closed) continue;
+    if (b.ch && !b.ch.over) {
+      b.ch.end("background", false, false, { sync: true });
+    }
+  }
+  const s = ws;
+  ws = wsReady = null;
+  wsNext = 0;
+  if (s) {
+    try { s.onclose = s.onmessage = s.onopen = null; } catch {}
+    try { s.close(1000, reason); } catch {}
+  }
+  for (const o of offers.values()) o.no(new Failure("background"));
+  offers.clear();
+  calls.clear();
+  if (session) lineUp(false);
+}
+function checkBoards(strictWake = false) {
+  if (!session || isHidden() || bgPaused) return;
+  sweepIdleChannels();
+  if (!wsReady && (!ws || ws.readyState !== 1)) signal().catch(() => {});
+  for (const b of boards.values()) {
+    if (b.closed || b.hibernated || b.code === "superseded" || ALARM_CODES.has(b.code) || b._reloadBudgetSpent) continue;
+    const ch = b.ch;
+    const deadPC = Boolean(ch && !ch.over && ch.pc && (
+      ["failed", "closed"].includes(ch.pc.connectionState)
+      || ["failed", "closed"].includes(ch.pc.iceConnectionState)
+      || (strictWake && (ch.pc.connectionState === "disconnected" || ch.pc.iceConnectionState === "disconnected"))
+      || (ch.dcOpen && (!ch.dc || ch.dc.readyState !== "open"))
+    ));
+    if (deadPC) ch.lost();
+    else if ((!ch || ch.over) && (b.bgPaused || b.bgDeferred || b.code === "background")) {
+      b.bgPaused = false;
+      b.bgDeferred = false;
+      if (b === current || !current) b.reconnect(true);
+    } else if ((!ch || ch.over) && AGAIN.has(b.code) && !queue.has(b)) {
+      b.reconnect();
+    }
+  }
+  queue.pump();
+}
+function onWake(source = "visibility") {
+  if (isHidden()) return;
+  clearBgGraceTimer();
+  const wasHiddenMs = hiddenAt ? Date.now() - hiddenAt : 0;
+  const wasBgPaused = bgPaused;
+  if (source === "visibility" || source === "pageshow" || wasBgPaused) {
+    hiddenAt = 0;
+    bgPaused = false;
+  }
+  if (startupRetryState) {
+    if (!startupRetryState.running && (source === "online" || Date.now() >= startupRetryState.targetAt)) {
+      startupRetryState.retryFn();
+    }
+    return;
+  }
+  if (!session) return;
+  const runWake = () => {
+    if (isHidden() || !session) return;
+    if (deferredStartOnline) {
+      deferredStartOnline = false;
+      signal().catch(() => {});
+      showInvites();
+      const target = current || [...boards.values()][0] || null;
+      if (target && (!target.ch || target.ch.over) && target.code !== "superseded") {
+        target.hibernated = false;
+        target.reconnect(true);
+      }
+      return;
+    }
+    if (ws && ws.readyState === 1 && (wasHiddenMs >= 1000 || source === "online" || source === "pageshow")) {
+      probeWsLiveness();
+    }
+    checkBoards(wasBgPaused || wasHiddenMs >= 3000 || source === "online" || source === "pageshow");
+    if (wasBgPaused) showInvites();
+  };
+  if (wasBgPaused || wasHiddenMs > 0 || source === "online" || source === "pageshow") {
+    const peerJustWoke = Date.now() - lastPeerWakeAt < 1200;
+    broadcastTabWake();
+    if (peerJustWoke) {
+      if (wakeStaggerTimer) clearTimeout(wakeStaggerTimer);
+      const stagger = 200 + Math.floor(Math.random() * 1000);
+      wakeStaggerTimer = setTimeout(() => { wakeStaggerTimer = null; runWake(); }, stagger);
+      return;
+    }
+  }
+  runWake();
+}
+function onHidden() {
+  if (!hiddenAt) hiddenAt = Date.now();
+  clearWakePing();
+  if (wakeStaggerTimer) { clearTimeout(wakeStaggerTimer); wakeStaggerTimer = null; }
+  armBgGraceTimer();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") onHidden();
+  else if (document.visibilityState === "visible") onWake("visibility");
+});
+addEventListener("pagehide", () => teardownForBackground("pagehide"));
+addEventListener("pageshow", e => { if (e.persisted || bgPaused) onWake("pageshow"); });
+addEventListener("focus", () => onWake("focus"));
+addEventListener("online", () => onWake("online"));
 
 async function pinOwner(seal, pq = null) {
   const old = await dbGet("pins", pinKey(seal.owner_id));
@@ -3281,11 +3907,14 @@ const isPhone = () => PHONE.matches;
 function loudAlarmActive() {
   const n = $("#note");
   if (n && !n.hidden && n.classList.contains("loud")) return true;
-  if (current && (current.el.classList.contains("alarm") || (current.box && current.box.childElementCount > 0))) return true;
+  if (current && current.el.classList.contains("alarm")) return true;
+  if (current && current.ch && !current.ch.over && current.ch.state === "pending") return true;
   return false;
 }
 function isUnifiedNow() {
-  return Boolean(session && current && current.band && current.unified && !loudAlarmActive());
+  if (!session || !current || loudAlarmActive()) return false;
+  if (current.band && current.unified) return true;
+  return Boolean(current._wasUnified && !ALARM_CODES.has(current.code));
 }
 function setSecurityOpen(open) {
   if (!root.classList.contains("unified")) { root.classList.remove("sec-open"); return; }
@@ -3423,14 +4052,90 @@ async function signOut() {
   try { await rv("POST", "/v2/logout"); } catch {}
   signedOut();
 }
+const STARTUP_BACKOFF_SEC = [5, 15, 30];
+let startupRetryState = null;
+function clearStartupRetry() {
+  if (startupRetryState) {
+    clearTimeout(startupRetryState.timer);
+    clearInterval(startupRetryState.tickTimer);
+    startupRetryState = null;
+  }
+  const el = $("#startupRetry");
+  if (el) { el.hidden = true; el.replaceChildren(); }
+}
+function showCalmStartupRetry(err, retryFn) {
+  const prevAttempt = startupRetryState ? startupRetryState.attempt : 0;
+  clearStartupRetry();
+  const el = $("#startupRetry");
+  if (!el) return;
+  const is429 = Boolean(err && (err.status === 429 || err.code === "rate-limited" || err.code === "http-429"));
+  const hintSec = (err && err.retryAfter) || 0;
+  const baseSec = STARTUP_BACKOFF_SEC[Math.min(prevAttempt, STARTUP_BACKOFF_SEC.length - 1)];
+  const jitteredSec = Math.max(is429 ? 5 : 3, Math.round(jitterMs(baseSec * 1000, 0.25) / 1000));
+  const waitSec = hintSec > 0 ? hintSec : jitteredSec;
+  const targetAt = Date.now() + waitSec * 1000;
+  $("#account").hidden = true;
+  $("#gone").hidden = true;
+  $("#empty").hidden = true;
+  $("#boards").hidden = true;
+  el.hidden = false;
+  const brandWrap = h("h1", {});
+  brandWrap.innerHTML = BRAND_HTML;
+  const countEl = h("p", { className: "retry-count" }, "");
+  const btn = h("button", { type: "button", className: "pill primary", id: "retryNow", onclick: () => runNow() }, "Try again now");
+  el.replaceChildren(
+    brandWrap,
+    h("h2", {}, is429 ? "Temporarily rate-limited" : "Can't reach the relay right now"),
+    h("p", { className: "retry-msg" }, is429
+      ? "Too many requests right now. Your saved boards and device key are safe."
+      : "The rendezvous isn't responding right now. Your saved boards and device key are safe."),
+    countEl,
+    h("div", { className: "acts" }, btn),
+  );
+  const st = startupRetryState = { attempt: prevAttempt + 1, timer: null, tickTimer: null, targetAt, retryFn, running: false, waitSec };
+  const updateLabel = () => {
+    if (startupRetryState !== st) return;
+    if (st.running) { countEl.textContent = "Trying again…"; return; }
+    const left = Math.max(0, Math.ceil((st.targetAt - Date.now()) / 1000));
+    countEl.textContent = left > 0 ? `Retrying automatically in ${left} s…` : "Retrying now…";
+  };
+  const runNow = () => {
+    if (startupRetryState !== st || st.running) return;
+    st.running = true;
+    btn.disabled = true;
+    clearTimeout(st.timer);
+    clearInterval(st.tickTimer);
+    updateLabel();
+    Promise.resolve().then(() => retryFn()).catch(() => {});
+  };
+  updateLabel();
+  st.tickTimer = setInterval(updateLabel, 500);
+  st.timer = setTimeout(() => {
+    if (startupRetryState !== st) return;
+    if (isHidden()) {
+      clearInterval(st.tickTimer);
+      countEl.textContent = "Paused in background — will retry when you return.";
+      return;
+    }
+    runNow();
+  }, waitSec * 1000);
+}
+
 function signedOut() {
+  clearStartupRetry();
+  clearBgGraceTimer();
+  clearWakePing();
+  if (wakeStaggerTimer) { clearTimeout(wakeStaggerTimer); wakeStaggerTimer = null; }
+  bgPaused = false;
+  deferredStartOnline = false;
+  autoReloading = false;
   if (!session) { showWelcome(); return; }
   queue.clear(); channelPool.clear(); discoveredProjects.clear();
   for (const b of [...boards.values()]) { b.closed = true; b.ch && b.ch.end("closed"); b.frameDrop(); b.el.remove(); }
   boards.clear(); session = null; invites = []; current = null;
   qrPending = []; clearPendingEnroll(); dbDel("kv", "qrInvites");
-  const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0;
-  if (s) s.close();
+  const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0; lastWsPongAt = 0;
+  if (s) { try { s.onclose = s.onmessage = s.onopen = null; } catch {} s.close(); }
   dbDel("kv", "session");
   root.classList.remove("in", "drawer", "board-open", "band", "unified", "sec-open", "sec-legacy"); syncUnified(); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").innerHTML = BRAND_HTML;
@@ -3446,6 +4151,7 @@ async function keptHint() {
   $("#keep-code").textContent = SAFARI ? SAFARI_HINT : "If this browser forgets this device, the vouch for this code is lost with it.";
 }
 async function showWelcome() {
+  clearStartupRetry();
   $("#account").hidden = false; $("#empty").hidden = true; $("#boards").hidden = true;
   const pins = await dbAll("pins").catch(() => []);
   const gone = pins.length > 0 || ((await dbGet("kv", "spentCodes").catch(() => [])) || []).length > 0;
@@ -3454,6 +4160,7 @@ async function showWelcome() {
   if (saved) $("#name").value = saved;
 }
 async function home() {
+  clearStartupRetry();
   root.classList.add("in"); paneShown();
   $("#account").hidden = true; $("#who").textContent = $("#whoOut").textContent = name; note("");
   await loadDevice();
@@ -3470,8 +4177,14 @@ async function home() {
   $("#boards").hidden = false;
   await renderCode();
   keptHint().then(() => renderCode()).catch(() => {});
-  signal().catch(() => {});
-  showInvites();
+  const hiddenBoot = isHidden() && !fragmentInvite;
+  if (hiddenBoot) {
+    deferredStartOnline = true;
+  } else {
+    deferredStartOnline = false;
+    signal({ allowHidden: Boolean(fragmentInvite) }).catch(() => {});
+    showInvites();
+  }
   let restored = 0;
   for (const s of (await dbGet("kv", "open")) || []) {
     if (!Array.isArray(s) || s.length < 4) continue;
@@ -3479,8 +4192,12 @@ async function home() {
     if (boards.has(o + "/" + p)) continue;
     const inv = { owner_id: o, project_id: p, shared: true, twice: false, all: !!(accepted[o + "/" + p] && accepted[o + "/" + p].all),
       seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } };
-    if (restored < POOL_MAX) { openBoard(inv, false); restored++; }
-    else { const b = new Board(inv); b.hibernated = true; }
+    if (restored === 0 && !hiddenBoot) { openBoard(inv, false); restored++; }
+    else {
+      const b = new Board(inv);
+      if (restored === 0 && hiddenBoot) { b.hibernated = false; b.bgDeferred = true; restored++; }
+      else b.hibernated = true;
+    }
   }
   await syncDirectory();
   show(current || [...boards.values()][0] || null);
@@ -3859,9 +4576,6 @@ async function start() {
   $("#about").ontoggle = () => $("#about").open && about();
   $("#owners-panel").ontoggle = () => $("#owners-panel").open && about();
   try { session = await dbGet("kv", "session"); name = (await dbGet("kv", "name")) || ""; } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
-  if (session) {
-    try { if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) { await loadDevice(); await refreshSession(); } } catch { session = null; }
-  }
   if (fragmentInvite && fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; }
   else if (fragmentInvite && !session) note(fragmentInvite.type === "enroll"
     ? "Sign in on the leased device to add this passkey."
@@ -3869,7 +4583,31 @@ async function start() {
   setInterval(() => qrTick().catch(() => {}), 15000);
   setInterval(() => sweepIdleChannels(), 30000);
   addEventListener("online", () => { qrTick().catch(() => {}); });
-  if (session) home().catch(e => { session = null; showWelcome(); note(say(e.code || "network"), true); });
+  async function bootWithSession() {
+    if (!session) { clearStartupRetry(); $("#account").hidden = false; showWelcome(); return; }
+    const savedDev = await dbGet("kv", "device").catch(() => null);
+    if (!savedDev) { signedOut(); return; }
+    device = savedDev;
+    device.id = await accountID(device.alg, device.key);
+    if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) {
+      try {
+        await refreshSession(session.token);
+      } catch (e) {
+        if (isTransientAuthError(e)) { showCalmStartupRetry(e, bootWithSession); return; }
+        signedOut();
+        return;
+      }
+    }
+    clearStartupRetry();
+    try {
+      await home();
+    } catch (e) {
+      if (isTransientAuthError(e)) { showCalmStartupRetry(e, bootWithSession); return; }
+      signedOut();
+      note(say((e && e.code) || "network"), true);
+    }
+  }
+  if (session) await bootWithSession();
   else { $("#account").hidden = false; showWelcome(); }
 }
 if (document.getElementById("app")) start();

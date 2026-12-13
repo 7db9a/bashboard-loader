@@ -518,6 +518,263 @@
       ownerCh.poison(); guestCh.poison();
     }
 
+    // Loader 3.1.1: multi-tab superseded guard, foreground-only reconnect, Safari sleep/wake recovery,
+    // ICE classifier & relay fallback, guarded reload budget, calm 429/503 UX, refreshSession lock,
+    // atomic pskMeta swap, and sticky unified shell.
+    {
+      // 1) Superseded pause: NOT in ALARM_CODES, NOT in AGAIN, in ENDS; handles both in-band error & signaling bye.
+      eq("3.1.1 superseded: in ENDS, excluded from AGAIN and ALARM_CODES",
+        ENDS.has("superseded") && !AGAIN.has("superseded") && !ALARM_CODES.has("superseded"), true);
+      {
+        const goneLog = [];
+        const bSup = { ownerID: ownerID, projectID: PROJECT, gone(code) { goneLog.push(code); }, update() {} };
+        const chInBand = new Channel(bSup);
+        chInBand.bound = true; chInBand.state = "ready"; chInBand.dcOpen = true;
+        await chInBand.frame(JSON.stringify({ t: "error", code: "superseded", message: "Another tab opened this board." }));
+        const chBye = new Channel(bSup);
+        chBye.bound = true; chBye.state = "ready"; chBye.dcOpen = true;
+        await chBye.signaled({ type: "bye", call: "c1", reason: "superseded" });
+        eq("3.1.1 superseded: both in-band error and signaling bye end immediately with 'superseded'",
+          goneLog.join(",") === "superseded,superseded" && chInBand.code === "superseded" && chBye.code === "superseded", true);
+
+        // BroadcastChannel tab-lease claim pauses sibling board cleanly without fighting.
+        let supCalled = false;
+        const fakeKey = "11111111111111111111111111111111/22222222222222222222222222222222";
+        const fakeBoard = { key: fakeKey, closed: false, hibernated: false, code: null, markSuperseded() { supCalled = true; this.code = "superseded"; } };
+        boards.set(fakeKey, fakeBoard);
+        try {
+          handleTabLeaseMessage({ t: "claim", tab: TAB_ID, key: fakeKey }); // own tab ignored
+          const selfIgnored = !supCalled;
+          handleTabLeaseMessage({ t: "claim", tab: "other-tab-id", key: fakeKey });
+          eq("3.1.1 tab-lease BroadcastChannel: ignores own tab and pauses on peer claim", selfIgnored && supCalled && fakeBoard.code === "superseded", true);
+        } finally {
+          boards.delete(fakeKey);
+        }
+      }
+
+      // 2) Foreground-only Queue.pump() + ±25% jitter + >=5s floor on rate-limited.
+      {
+        eq("3.1.1 jitterMs stays within ±25% bounds",
+          jitterMs(10000, 0.25, () => 0) === 7500 && jitterMs(10000, 0.25, () => 0.5) === 10000 && jitterMs(10000, 0.25, () => 1) === 12500, true);
+        const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState") || Object.getOwnPropertyDescriptor(document, "visibilityState");
+        const setVis = v => Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+        try {
+          setVis("hidden");
+          const q = new Queue(2000);
+          let attempts = 0;
+          const bAuto = { _manual: false, closed: false, hibernated: false, bgPaused: false, async attempt() { attempts++; return "dropped"; }, retrying() {}, stuck() {} };
+          q.add(bAuto);
+          await new Promise(r => setTimeout(r, 20));
+          const deferredWhileHidden = attempts === 0 && q.list.length === 1;
+          setVis("visible");
+          let ratePause = 0;
+          const bRate = { _manual: false, closed: false, hibernated: false, bgPaused: false, _lastRetryAfter: 0, async attempt() { return "rate-limited"; }, retrying(ms) { ratePause = ms; }, stuck() {} };
+          const q2 = new Queue(2000);
+          q2.add(bRate);
+          await new Promise(r => setTimeout(r, 20));
+          q2.clear();
+          q.clear();
+          eq("3.1.1 Queue: defers auto-dial while hidden and enforces >=5s floor on rate-limited",
+            deferredWhileHidden && ratePause >= 5000, true);
+        } finally {
+          if (origVisDesc) Object.defineProperty(document, "visibilityState", origVisDesc);
+          else delete document.visibilityState;
+        }
+      }
+
+      // 3) 45s background grace teardown, synchronous pagehide pc.close(), ownerPending exemption & terminal 1006 close.
+      {
+        const origVisDesc = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState") || Object.getOwnPropertyDescriptor(document, "visibilityState");
+        const setVis = v => Object.defineProperty(document, "visibilityState", { configurable: true, get: () => v });
+        const savedWs = ws, savedWsReady = wsReady, savedOwnerPending = ownerPending, savedBgPaused = bgPaused, savedSession = session;
+        try {
+          setVis("hidden");
+          hiddenAt = Date.now();
+          let pcClosedSync = false, wsClosedCode = 0, termEvent = null, droppedFrame = false, htmlKept = true;
+          const fakeKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+          const fakeCh = new Channel({
+            ownerID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", projectID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            gone(code) { if (code === "background") { fakeBoard.ch = null; fakeBoard.bgPaused = true; } else droppedFrame = true; },
+          });
+          fakeCh.pc = { close() { pcClosedSync = true; } };
+          fakeCh.terms.set("term1", ev => { termEvent = ev; });
+          const fakeBoard = { key: fakeKey, closed: false, ch: fakeCh, html: "<html>ok</html>", bgPaused: false, frameDrop() { droppedFrame = true; htmlKept = false; } };
+          boards.set(fakeKey, fakeBoard);
+          ws = { readyState: 1, close(c) { wsClosedCode = c; }, send() {} };
+          wsReady = Promise.resolve(ws);
+          session = null; // keep lineUp side-effect free in self-test DOM
+
+          // With ownerPending active, short grace (15ms) must NOT tear down yet!
+          ownerPending = { board: fakeBoard, id: 1 };
+          armBgGraceTimer(15, 120);
+          await new Promise(r => setTimeout(r, 40));
+          const exemptedWebAuthn = !pcClosedSync && wsClosedCode === 0;
+          clearBgGraceTimer();
+          ownerPending = null;
+
+          // Synchronous teardown (as invoked by pagehide or 45s grace expiry) closes pc & ws synchronously,
+          // sends terminal 1006 "background", and preserves rendered html/DOM!
+          teardownForBackground("pagehide");
+          eq("3.1.1 background teardown: ownerPending exempted, sync pc.close() + ws.close(1000), terminal 1006, DOM preserved",
+            exemptedWebAuthn && pcClosedSync && wsClosedCode === 1000 && !droppedFrame && htmlKept
+            && termEvent && termEvent.t === "term-close" && termEvent.close_code === 1006 && termEvent.message === "background", true);
+          boards.delete(fakeKey);
+        } finally {
+          clearBgGraceTimer();
+          if (origVisDesc) Object.defineProperty(document, "visibilityState", origVisDesc);
+          else delete document.visibilityState;
+          ws = savedWs; wsReady = savedWsReady; ownerPending = savedOwnerPending; bgPaused = savedBgPaused; session = savedSession; hiddenAt = 0;
+        }
+      }
+
+      // 4) Post-wake WS ping/pong watchdog: sends ping, force-reopens silent zombie WS after timeout.
+      {
+        const savedWs = ws, savedWsReady = wsReady, savedSession = session;
+        try {
+          session = null;
+          const sentFrames = [];
+          let closedZombie = false;
+          ws = { readyState: 1, send(s) { sentFrames.push(JSON.parse(s)); }, close() { closedZombie = true; } };
+          wsReady = Promise.resolve(ws);
+          probeWsLiveness(25);
+          const sentPing = sentFrames.length === 1 && sentFrames[0].type === "ping" && /^wake-\d+$/.test(sentFrames[0].id);
+          await new Promise(r => setTimeout(r, 60));
+          eq("3.1.1 post-wake WS watchdog: sends ping and force-closes silent WS on timeout",
+            sentPing && closedZombie && ws === null, true);
+        } finally {
+          clearWakePing();
+          ws = savedWs; wsReady = savedWsReady; session = savedSession;
+        }
+      }
+
+      // 5) ICE candidate classifier: usable vs .local mDNS vs relay vs empty.
+      {
+        const cEmpty = classifyIceCandidate("");
+        const cMdns = classifyIceCandidate({ candidate: "candidate:1 1 udp 2122260223 abcdef12-3456.local 54321 typ host" });
+        const cHost = classifyIceCandidate({ candidate: "candidate:2 1 udp 2122260223 192.0.2.10 54321 typ host" });
+        const cSrflx = classifyIceCandidate({ candidate: "candidate:3 1 udp 1686052607 198.51.100.2 54321 typ srflx raddr 0.0.0.0 rport 0" });
+        const cRelay = classifyIceCandidate({ candidate: "candidate:4 1 udp 41885439 203.0.113.9 54321 typ relay raddr 198.51.100.2 rport 54321" });
+        eq("3.1.1 ICE classifier: empty, .local mDNS unusable, host/srflx/relay usable & relay tagged",
+          cEmpty.empty && !cEmpty.usable
+          && cMdns.mdns && !cMdns.usable && !cMdns.relay
+          && cHost.usable && !cHost.mdns && !cHost.relay
+          && cSrflx.usable && !cSrflx.relay
+          && cRelay.usable && cRelay.relay, true);
+      }
+
+      // 6) sessionStorage auto-reload loop-guard budget (1/5m, 2/30m) & strict exclusions.
+      {
+        const mem = new Map();
+        const store = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+        const t0 = 1700000000000;
+        const base = { code: "ice-empty", relayOnly: true, gotAnswer: false, visible: true, online: true, wsHealthy: true, ownerPendingActive: false, iceStreak: 2, storage: store, now: t0 };
+        const d1 = shouldTriggerAutoReload(base);
+        recordAutoReload(store, t0);
+        const d2TooSoon = shouldTriggerAutoReload({ ...base, now: t0 + 4 * 60 * 1000 });
+        const d3After5m = shouldTriggerAutoReload({ ...base, now: t0 + 6 * 60 * 1000 });
+        recordAutoReload(store, t0 + 6 * 60 * 1000);
+        const d4Cap2In30m = shouldTriggerAutoReload({ ...base, now: t0 + 15 * 60 * 1000 });
+        const d5After30m = shouldTriggerAutoReload({ ...base, now: t0 + 31 * 60 * 1000 });
+        const exclusions = [
+          shouldTriggerAutoReload({ ...base, code: "rate-limited", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "network", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "owner-offline", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "superseded", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "key-changed", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "epoch-stale", now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, code: "no-route", gotAnswer: false, now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, online: false, now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, wsHealthy: false, now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, ownerPendingActive: true, now: t0 + 40 * 60 * 1000 }),
+          shouldTriggerAutoReload({ ...base, relayOnly: false, iceStreak: 1, now: t0 + 40 * 60 * 1000 }),
+        ];
+        eq("3.1.1 auto-reload loop guard: allows 1/5m, caps 2/30m, resets after 30m, excludes 429/offline/alarms/ownerPending",
+          d1.ok && !d2TooSoon.ok && d2TooSoon.reason === "budget" && d3After5m.ok
+          && !d4Cap2In30m.ok && d4Cap2In30m.reason === "budget" && d5After30m.ok
+          && exclusions.every(r => !r.ok), true);
+      }
+
+      // 7) Calm 429/503 helpers (Retry-After parsing, transient classification, rv() preserves session on 429/503).
+      {
+        eq("3.1.1 parseRetryAfter handles JSON retry_after, integer header, HTTP-date",
+          parseRetryAfter("17", 0) === 17 && parseRetryAfter("99", 12) === 12
+          && parseRetryAfter(new Date(1700000025000).toUTCString(), 0, 1700000000000) === 25
+          && parseRetryAfter("", 0) === 0, true);
+        const f429 = httpFailure({ status: 429, headers: { get: k => k === "Retry-After" ? "14" : null } }, { error: "rate-limited", retry_after: 14 });
+        const f503 = httpFailure({ status: 503, headers: { get: () => null } }, {});
+        const f401 = httpFailure({ status: 401, headers: { get: () => null } }, { error: "unauthorized" });
+        eq("3.1.1 transient auth classification separates 429/503 from definitive 401",
+          isTransientAuthError(f429) && f429.retryAfter === 14 && isTransientAuthError(f503) && !isTransientAuthError(f401), true);
+      }
+
+      // 8) Cross-tab refreshSession() lock dedup: second caller adopts fresh token from IDB with zero extra network calls.
+      {
+        const savedSession = session, savedDevice = device, savedFetch = window.fetch;
+        const origSavedSession = await dbGet("kv", "session").catch(() => null);
+        try {
+          const stale = { id: guestID, token: "stale-tok-1", expires: new Date(Date.now() - 1000).toISOString() };
+          const fresh = { id: guestID, token: "fresh-tok-2", expires: new Date(Date.now() + 3600000).toISOString() };
+          await dbPut("kv", "session", stale);
+          session = { ...stale };
+          device = { id: guestID, alg: "ed25519", key: GUEST, priv: guestK, label: "Test" };
+          let fetchCount = 0;
+          window.fetch = async url => {
+            fetchCount++;
+            if (String(url).endsWith("/v2/auth/challenge")) {
+              await new Promise(r => setTimeout(r, 25));
+              return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ challenge: "ch-lock-1" }) };
+            }
+            return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id: fresh.id, token: fresh.token, expires: fresh.expires }) };
+          };
+          await Promise.all([refreshSession(stale.token), refreshSession(stale.token)]);
+          eq("3.1.1 refreshSession lock: 2 concurrent callers hit /v2/auth only once (2 fetches total) and adopt fresh token",
+            fetchCount === 2 && session.token === fresh.token, true);
+        } finally {
+          window.fetch = savedFetch;
+          session = savedSession;
+          device = savedDevice;
+          if (origSavedSession) await dbPut("kv", "session", origSavedSession);
+          else await dbDel("kv", "session");
+        }
+      }
+
+      // 9) Atomic pskMeta swap: loadPskMeta() never exposes an empty window before await resolves.
+      {
+        const atomicOwner = "feedfacefeedfacefeedfacefeedface";
+        await pskDelete(atomicOwner);
+        await pskInstallOrReseed(atomicOwner, guestID, fill(32, 0x11), "qr");
+        const p = loadPskMeta();
+        const midAwaitHadOwner = pskMeta.has(atomicOwner);
+        await p;
+        const postAwaitHadOwner = pskMeta.has(atomicOwner);
+        await pskDelete(atomicOwner);
+        eq("3.1.1 atomic pskMeta swap: stays populated during await dbAll('psks') with zero Legacy v3 flash",
+          midAwaitHadOwner && postAwaitHadOwner, true);
+      }
+
+      // 10) Sticky unified shell: stays unified during temporary disconnect / superseded, exits on loud alarm or non-unified.
+      {
+        const savedSession = session, savedCurrent = current;
+        try {
+          session = { id: guestID, token: "t", expires: new Date(Date.now() + 60000).toISOString() };
+          const mkEl = alarm => ({ classList: { contains: c => c === "alarm" && alarm } });
+          current = { band: false, unified: false, _wasUnified: true, code: "dropped", el: mkEl(false), ch: null };
+          const stickyDisconnect = isUnifiedNow();
+          current = { band: false, unified: false, _wasUnified: true, code: "superseded", el: mkEl(false), ch: null };
+          const stickySuperseded = isUnifiedNow();
+          current = { band: false, unified: false, _wasUnified: true, code: "key-changed", el: mkEl(true), ch: null };
+          const exitsOnAlarm = !isUnifiedNow();
+          current = { band: false, unified: false, _wasUnified: false, code: "dropped", el: mkEl(false), ch: null };
+          const nonUnifiedStaysClassic = !isUnifiedNow();
+          eq("3.1.1 sticky unified shell: stays unified on disconnect/superseded, exits on loud alarm or non-unified board",
+            stickyDisconnect && stickySuperseded && exitsOnAlarm && nonUnifiedStaysClassic, true);
+        } finally {
+          session = savedSession;
+          current = savedCurrent;
+        }
+      }
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);

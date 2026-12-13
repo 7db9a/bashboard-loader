@@ -140,6 +140,12 @@ html:not(.unified) #yours-summary { display: none; }
 #account .lead { color: var(--muted); margin: 0 0 18px; }
 #account .btns { display: flex; gap: 10px; margin: 20px 0 8px; flex-wrap: wrap; }
 #account .btns .primary { background: var(--strong); color: var(--strong-ink); min-width: 130px; }
+#startupRetry { max-width: 440px; margin: 16vh auto 32px; padding: 22px 24px; }
+#startupRetry h1 { font-size: 24px; margin: 0 0 8px; }
+#startupRetry h2 { font-size: 18px; margin: 10px 0 6px; font-weight: 650; }
+#startupRetry .retry-msg { margin: 0 0 10px; color: var(--ink); }
+#startupRetry .retry-count { margin: 0 0 14px; font-size: 13.5px; color: var(--muted); }
+#startupRetry .acts { margin-top: 14px; }
 
 /* the pane: quiet rows under small headings */
 #pane { position: fixed; left: 0; top: 0; bottom: 0; width: var(--pane-w); z-index: 52; overflow-y: auto; overscroll-behavior: contain;
@@ -194,12 +200,26 @@ html:not(.fold) #emptyOpen { display: none; }
 html.in body { padding-left: var(--pane-w); }
 #note:not([hidden]) { margin: 12px 16px; }
 .board > .status { margin: 0; }
-.board > .status:not(:empty) { height: 30px; padding: 6px 16px; font-size: 12.5px; line-height: 18px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.board > .status:not(:empty) { min-height: 30px; padding: 6px 16px; font-size: 12.5px; line-height: 18px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.board > .status.calm:not(:empty) {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  min-height: 44px; height: auto; padding: 6px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+  color: var(--ink); font-size: 13.5px; white-space: normal; overflow: visible;
+}
+.board > .status.calm .status-msg { flex: 1 1 180px; min-width: 0; color: var(--muted); }
+.board > .status.calm .status-act {
+  flex: none; min-height: 34px; padding: 5px 14px; font-size: 13.5px; font-weight: 550;
+  background: var(--strong); color: var(--strong-ink);
+}
 .codebox:not(:empty) { max-width: 600px; margin: 24px auto; padding: 18px 22px; background: var(--panel); border-radius: 18px; box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04); }
+.codebox .calm-msg { margin: 0 0 6px; font-size: 16px; font-weight: 620; color: var(--ink); }
+.codebox .codebox-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .board.alarm .codebox { border: 2px solid var(--bad); }
 .code { font: 600 2rem/1.2 ui-monospace, monospace; letter-spacing: .05em; margin: 8px 0; }
 .board iframe { display: block; width: 100%; height: 100dvh; border: 0; background: var(--bg); }
 .board > .status:not(:empty) ~ iframe { height: calc(100dvh - 30px); }
+.board > .status.calm:not(:empty) ~ iframe { height: calc(100dvh - 46px); }
 
 /* a laptop, the pane folded: the opener floats at the top left; a board page that draws its band
    leaves room for it there, an older one is set beside it */
@@ -241,6 +261,8 @@ html.in body { padding-left: var(--pane-w); }
   html.band .board > .status:not(:empty) ~ iframe { height: calc(100dvh - 30px); }
   .codebox:not(:empty) { margin: 12px; }
   #account { padding-top: 14vh; }
+  #startupRetry { margin: 12vh 14px 24px; padding: 18px 18px; }
+  .board > .status.calm .status-act { min-height: 44px; padding: 8px 16px; }
   /* no board open: the list itself, as a group of rows */
   #empty { padding: 4px 16px 24px; text-align: left; }
   #empty h1 { font-size: 30px; margin: 6px 4px 16px; }
@@ -314,8 +336,17 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
    only the top-right #shieldBtn and opens #pane as a top-level Trusted Device & Security sheet. */
 html.in.unified body { padding-left: 0 !important; padding-top: 0 !important; }
 html.in.unified #bar { display: none !important; }
-html.in.unified .board iframe { height: 100dvh; }
-html.in.unified .board > .status:not(:empty) ~ iframe { height: calc(100dvh - 30px); }
+html.in.unified #note:not([hidden]) { margin: 12px 68px 12px 16px; }
+html.in.unified .board:not([hidden]) { display: flex; flex-direction: column; min-height: 100dvh; height: 100dvh; }
+html.in.unified .board > .status { flex: none; }
+html.in.unified .board > .status:empty { display: none; }
+html.in.unified .board > .status:not(:empty) { padding-right: 68px; }
+html.in.unified .board > .codebox { flex: none; }
+html.in.unified .board > .codebox:empty { display: none; }
+html.in.unified .board > .codebox:not(:empty) { margin-top: 64px; }
+html.in.unified .board iframe { flex: 1 1 auto; min-height: 0; height: auto; }
+html.in.unified .board > .status:not(:empty) ~ iframe { height: auto; }
+html.in.unified .board > .status.calm:not(:empty) ~ iframe { height: auto; }
 html.in.unified #pane { display: flex; flex-direction: column; }
 html.in.unified .phead { order: 0; }
 html.in.unified .phead .brand { display: none; }
@@ -347,6 +378,20 @@ html.in.unified.sec-open #shade { position: fixed; inset: 0; z-index: 79; backgr
 }
 @media (max-width: 799px) {
   .shield-btn { top: calc(env(safe-area-inset-top) + 11px); right: 12px; width: 44px; height: 44px; }
+  html.in.unified #note:not([hidden]) { margin: calc(env(safe-area-inset-top) + 12px) 68px 12px 16px; }
+  html.in.unified .board > .status:not(:empty) {
+    padding-top: calc(env(safe-area-inset-top) + 8px);
+    padding-bottom: 8px;
+    padding-right: 68px;
+    min-height: calc(env(safe-area-inset-top) + 34px);
+    height: auto;
+  }
+  html.in.unified .board > .status.calm:not(:empty) {
+    min-height: calc(env(safe-area-inset-top) + 52px);
+  }
+  html.in.unified .board > .codebox:not(:empty) {
+    margin-top: calc(env(safe-area-inset-top) + 64px);
+  }
   html.in.unified #pane {
     left: 0; right: 0; top: auto; bottom: 0;
     width: 100%; max-height: 90dvh; z-index: 80;
