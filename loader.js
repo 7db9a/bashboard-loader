@@ -1821,9 +1821,9 @@ function socket() {
     s.onopen = () => s.send(JSON.stringify({ type: "hello", v: 2, token: session.token, role: "guest" }));
     s.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.type === "ready") { wsWait = 1000; lastWsPongAt = Date.now(); lineUp(true); ok(s); showInvites(); queue.pump(); }
+      lastWsPongAt = Date.now();
+      if (m.type === "ready") { wsWait = 1000; lineUp(true); ok(s); showInvites(); queue.pump(); }
       else if (m.type === "pong") {
-        lastWsPongAt = Date.now();
         if (wakePingPending && wakePingPending.ws === s && (!m.id || wakePingPending.id === m.id)) clearWakePing();
       }
       else if (m.type === "invite" || m.type === "routing-removed") { qrNoteSignal(m); showInvites(); }
@@ -2881,6 +2881,8 @@ class Board {
     }
     this.ch = null;
     this.code = "superseded";
+    this.bgPaused = false;
+    this.bgDeferred = false;
     this.renderSuperseded();
     renderBoards();
     syncUnified();
@@ -3252,6 +3254,8 @@ class Board {
     if (code === "superseded") {
       // Calm non-alarming pause: never auto-reconnect, never drop board, keep unified shell.
       this.ch = null;
+      this.bgPaused = false;
+      this.bgDeferred = false;
       queue.drop(this);
       this.renderSuperseded();
       renderBoards();
@@ -3279,10 +3283,14 @@ class Board {
     }
     const iceCh = ch || this.ch;
     const isIceRouteFail = code === "ice-empty" || (code === "no-route" && Boolean(iceCh && iceCh.gotAnswer));
-    if (isIceRouteFail && wsHealthyRecently() && !isHidden()) {
+    const wsOpen = Boolean(lineConnected && ws && ws.readyState === 1);
+    if (isIceRouteFail && !isHidden()) {
       if (!iceCh || !iceCh.relayOnly) {
-        this._nextRelayOnly = true;
-        this._iceFailStreak = Math.max(1, (this._iceFailStreak || 0) + 1);
+        if (wsOpen) {
+          this._nextRelayOnly = true;
+          this._iceFailStreak = Math.max(1, (this._iceFailStreak || 0) + 1);
+          if (!wsHealthyRecently()) probeWsLiveness();
+        }
       } else {
         this._nextRelayOnly = false;
         this._iceFailStreak = Math.max(2, (this._iceFailStreak || 0) + 1);

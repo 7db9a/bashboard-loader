@@ -773,6 +773,72 @@
           current = savedCurrent;
         }
       }
+
+      // 11) Idle >30s WS still triggers Attempt 1 relay fallback + probeWsLiveness(), non-pong server frames refresh wsHealthyRecently(),
+      //     and superseded clears bgPaused/bgDeferred.
+      {
+        const savedWs = ws, savedWsReady = wsReady, savedLine = lineConnected, savedPongAt = lastWsPongAt, savedSession = session, savedOrigWS = window.WebSocket;
+        try {
+          session = null;
+          const sentPings = [];
+          lineConnected = true;
+          ws = { readyState: 1, send(s) { sentPings.push(JSON.parse(s)); }, close() {} };
+          wsReady = Promise.resolve(ws);
+          lastWsPongAt = Date.now() - 60000; // stale (>30s idle)
+          const wasStale = !wsHealthyRecently();
+          const fakeB = {
+            key: "11111111111111111111111111111111/33333333333333333333333333333333",
+            ownerID: "11111111111111111111111111111111", projectID: "33333333333333333333333333333333",
+            owner: "Host", html: "<html>ok</html>", closed: false, hibernated: false, bgPaused: true, bgDeferred: true,
+            _nextRelayOnly: false, _iceFailStreak: 0,
+            status: { className: "", textContent: "" }, box: { replaceChildren() {} },
+            el: { classList: { remove() {}, toggle() {} } },
+            renderSuperseded() {},
+          };
+          const origQAdd = queue.add.bind(queue);
+          queue.add = () => {};
+          try {
+            Board.prototype.gone.call(fakeB, "ice-empty", false, { relayOnly: false, gotAnswer: false });
+          } finally {
+            queue.add = origQAdd;
+          }
+          const relayArmedAndProbed = wasStale && fakeB._nextRelayOnly === true && fakeB._iceFailStreak === 1
+            && sentPings.length === 1 && sentPings[0].type === "ping";
+          clearWakePing();
+
+          // Superseded clears bgPaused and bgDeferred consistently.
+          fakeB.bgPaused = true; fakeB.bgDeferred = true; fakeB.ch = null;
+          Board.prototype.markSuperseded.call(fakeB);
+          const supClearedMark = fakeB.code === "superseded" && fakeB.bgPaused === false && fakeB.bgDeferred === false;
+          fakeB.bgPaused = true; fakeB.bgDeferred = true;
+          Board.prototype.gone.call(fakeB, "superseded", false, null);
+          const supClearedGone = fakeB.code === "superseded" && fakeB.bgPaused === false && fakeB.bgDeferred === false;
+
+          // Non-pong server WS frame refreshes wsHealthyRecently().
+          let capturedSock = null;
+          window.WebSocket = class FakeWS {
+            constructor() { this.readyState = 1; capturedSock = this; }
+            send() {}
+            close() { this.readyState = 3; }
+          };
+          session = { id: guestID, token: "t", expires: new Date(Date.now() + 60000).toISOString() };
+          const sockP = socket();
+          sockP.catch(() => {});
+          lineConnected = true;
+          lastWsPongAt = Date.now() - 60000;
+          const staleBeforeFrame = !wsHealthyRecently();
+          capturedSock.onmessage({ data: JSON.stringify({ type: "offer-sent", id: "nonexistent", call: "c99" }) });
+          const freshAfterNonPong = wsHealthyRecently();
+          if (capturedSock) { capturedSock.onclose = null; capturedSock.close(); }
+
+          eq("3.1.1 idle WS relay fallback + probe, non-pong server frame freshness, and superseded bg flags cleared",
+            relayArmedAndProbed && supClearedMark && supClearedGone && staleBeforeFrame && freshAfterNonPong, true);
+        } finally {
+          clearWakePing();
+          window.WebSocket = savedOrigWS;
+          ws = savedWs; wsReady = savedWsReady; lineConnected = savedLine; lastWsPongAt = savedPongAt; session = savedSession;
+        }
+      }
     }
 
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
