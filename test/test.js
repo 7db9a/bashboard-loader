@@ -1281,6 +1281,59 @@
       void relSeed;
     }
 
+    // 3.2.0: Pure-JS NIST FIPS 205 SLH-DSA-SHA2 (128f/192s/256s), v4 PQ QR, 0x14 PQ vouch, InviteSeal.owner_alg
+    {
+      const fromHex = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
+      const katSeed = concat(
+        fromHex("c42bcb3b5a6f331f5cce899253c6d9e2"),
+        fromHex("9ff2b7ead7a04bab1794db8cc659c3b4"),
+        fromHex("a868f1bd5debc12d4c9fad66aabd0a94"),
+      );
+      const { pk: katPk, sk: katSk } = slhKeygen("slh-dsa-sha2-128f", katSeed);
+      eq("3.2.0 SLH-DSA-128f ACVP tcId 21 pk", hex(katPk), "a868f1bd5debc12d4c9fad66aabd0a94b546df247be4c457f3d467cdfcfabd39");
+      const katMsg = "bashboard-signin-v3\n0123456789abcdef0123456789abcdef\nchallenge";
+      const katSig = slhSign("slh-dsa-sha2-128f", katSk, katMsg, "bashboard-id-v1", katPk.slice(0, 16));
+      eq("3.2.0 SLH-DSA-128f ACVP tcId 21 sig sha256", hex(await sha256(katSig)), "22c35de3cb30c0ae26b7f0192b51d761d6b83042ce4308ba679f67b4ba72ce01");
+      eq("3.2.0 SLH-DSA-128f verifyOwner accepts valid sig", await verifyOwner(b64(katPk), b64(katSig), katMsg, "slh-dsa-sha2-128f"), true);
+      const badSig = katSig.slice(); badSig[badSig.length - 1] ^= 1;
+      eq("3.2.0 SLH-DSA-128f verifyOwner rejects tampered sig", await verifyOwner(b64(katPk), b64(badSig), katMsg, "slh-dsa-sha2-128f"), false);
+      eq("3.2.0 SLH-DSA-128f rejects wrong context", slhVerify("slh-dsa-sha2-128f", katPk, katSig, katMsg, "bashboard-release-v1"), false);
+
+      // Default newDeviceKey uses stateless SLH-DSA-SHA2-128f; two signs produce distinct valid sigs.
+      const devPQ = await newDeviceKey();
+      const s1 = await sign(devPQ, "multi-tab-msg-1"), s2 = await sign(devPQ, "multi-tab-msg-1");
+      eq("3.2.0 newDeviceKey defaults to slh-dsa-sha2-128f & stateless hedged sign",
+        devPQ.alg === "slh-dsa-sha2-128f" && s1 !== s2 &&
+        await verifyOwner(devPQ.key, s1, "multi-tab-msg-1", devPQ.alg) &&
+        await verifyOwner(devPQ.key, s2, "multi-tab-msg-1", devPQ.alg), true);
+
+      // v4 PQ QR fragments (82 / 98 / 114 bytes) & QR v10 rendering.
+      const sec32 = new Uint8Array(32).fill(0x42);
+      const pid16 = fromHex("00112233445566778899aabbccddeeff");
+      for (const [alg, ab, klen] of [["slh-dsa-sha2-128f", 0x11, 32], ["slh-dsa-sha2-192s", 0x12, 48], ["slh-dsa-sha2-256s", 0x13, 64]]) {
+        const rawPK = new Uint8Array(klen).fill(ab);
+        const frag = b64u(concat(Uint8Array.of(0x11), pid16, sec32, Uint8Array.of(ab), rawPK));
+        const parsed = parseFragmentInvite("#" + frag);
+        const svg = qrSvg("https://loader.bashboard.org/#" + frag);
+        eq(`3.2.0 v4 PQ QR (${alg})`, parsed.v === 4 && parsed.ownerAlg === alg && parsed.ownerKey === b64(rawPK) && svg.startsWith("<svg"), true);
+
+        const vp = packVouchQRV4({ alg, key: b64(rawPK), secret: sec32, label: "PQ Dev" });
+        const vparsed = await parseVouchQRV4("#" + vp);
+        eq(`3.2.0 0x14 PQ vouch QR (${alg})`, vparsed.alg === alg && vparsed.key === b64(rawPK) && vparsed.label === "PQ Dev", true);
+      }
+
+      // v4 InviteSeal with owner_alg="slh-dsa-sha2-256s".
+      const pqOwnerPK = b64(new Uint8Array(64).fill(0x7a));
+      const pqOwnerID = await accountID("slh-dsa-sha2-256s", pqOwnerPK);
+      const pqBlob = await sealInviteV4(sec32, {
+        guestID, ownerID: pqOwnerID, ownerAlg: "slh-dsa-sha2-256s", ownerKey: pqOwnerPK,
+        ownerName: "PQ Owner", projectID: PROJECT, projectName: "PQ Board", nonce: b64(new Uint8Array(16).fill(9)), via: "qr",
+      });
+      const pqOpened = await openInviteV4(sec32, pqBlob, guestID, pqOwnerID, PROJECT);
+      eq("3.2.0 v4 InviteSeal preserves owner_alg=slh-dsa-sha2-256s",
+        pqOpened !== null && pqOpened.owner_alg === "slh-dsa-sha2-256s" && pqOpened.owner_key === pqOwnerPK, true);
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);

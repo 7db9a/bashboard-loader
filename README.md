@@ -31,10 +31,19 @@ A copied link exposes its PSK to anyone who can read that link; comparing safety
 codes authenticates a peer but cannot restore secrecy to a leaked PSK. Legacy
 v3 / BB1 paths remain available and do not automatically become PQ channels.
 
-**v0.2.0 roadmap:** Mode 2 remote KEM and `SLH-DSA-SHA2` identity/release signing
-are planned, not shipped. Device/owner signing identities remain classical in
-3.0.0. Mode 1 protects PSK-established transport; it does not protect a compromised
-browser, publishing origin or endpoint.
+**Post-quantum `SLH-DSA-SHA2` identities (Loader 3.2.0):** Pure dependency-free JavaScript
+NIST FIPS 205 `SLH-DSA-SHA2` (`128f` / `192s` / `256s`, pure context `"bashboard-id-v1"`,
+cross-verified byte-for-byte against NIST ACVP tcId 21/81, Gandalf, and OpenSSL 3.5.9
+KATs). New browser profiles default to stateless **`slh-dsa-sha2-128f`** device keys in
+IndexedDB (`kv.device`, hedged randomized signing with zero index counter — safe across
+concurrent tabs and backup/restore; measured headless Chrome latency: ~2.6 ms keygen,
+~61 ms sign, ~3.9 ms verify; Node: ~3.1 ms keygen, ~72 ms sign, ~4.3 ms verify), while
+existing Ed25519 and P-256 browser profiles continue to work seamlessly. Supports v4 PQ
+owner QR invites (`82/98/114 B` for `128f`/`192s`/`256s`), `0x14` PQ vouch QRs
+(`0x11`/`0x12`/`0x13`), `InviteSeal.owner_alg`, `bind.alg` pinning, PQ `spent` &
+`add-device`, and `64 KiB` signed DataChannel frames (`MAX_SIGNED_FRAME = 65536`). Mode 1
++ `SLH-DSA-SHA2` protects PSK-established transport and authentication without ECC/RSA;
+it does not protect a compromised browser, publishing origin, or endpoint.
 
 ## What you see
 

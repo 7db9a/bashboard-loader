@@ -5,10 +5,11 @@
 "use strict";
 const VERSION = "3.3.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
-const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
+const PREFER_SLHDSA = true; // new browser device keys default to stateless NIST FIPS 205 SLH-DSA-SHA2-128f
+const PREFER_ED25519 = true; // legacy fallback preference when PREFER_SLHDSA is false
 const RELEASE_ED25519_PUBKEYS = []; // pinned offline Ed25519 release signing pubkeys (base64 raw 32B)
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
-const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8, MAX_DOWNLOAD = 5 * 1024 * 1024;
+const MAX_FRAME = 16384, MAX_SIGNED_FRAME = 65536, MAX_BODY = 8 << 20, IN_FLIGHT = 8, MAX_DOWNLOAD = 5 * 1024 * 1024;
 const HIGH_WATER = 1024 * 1024, LOW_WATER = 256 * 1024;
 // One of five accent palettes, picked per page load and never persisted: the brackets and
 // cursor of the [bash:board] wordmark.
@@ -34,12 +35,457 @@ function unb64u(s) { // the page and the server speak base64url, no padding
   const p = s.replace(/-/g, "+").replace(/_/g, "/");
   return unb64(p + "=".repeat((4 - p.length % 4) % 4));
 }
+// ---------------------------------------------------------------- Pure-JS FIPS 205 SLH-DSA-SHA2 (128f / 192s / 256s)
+// Zero external dependencies; matches NIST FIPS 205 §10.2 pure context encoding ("bashboard-id-v1"),
+// §11.2.1 Category 1 SHA-256 (128f) and §11.2.2 Category 3/5 SHA-256+SHA-512 (192s/256s).
+const SLH_ID_CTX = "bashboard-id-v1";
+const SLH_PARAMS = {
+  "slh-dsa-sha2-128f": { n: 16, m: 34, h: 66, d: 22, hp: 3, a: 6, k: 33, len1: 32, len: 35, mdLen: 25, treeBytes: 8, leafBytes: 1, treeMask: (1n << 63n) - 1n, leafMask: 7, pkLen: 32, skLen: 64, sigLen: 17088, sha512: false },
+  "slh-dsa-sha2-192s": { n: 24, m: 39, h: 63, d: 7, hp: 9, a: 14, k: 17, len1: 48, len: 51, mdLen: 30, treeBytes: 7, leafBytes: 2, treeMask: (1n << 54n) - 1n, leafMask: 511, pkLen: 48, skLen: 96, sigLen: 16224, sha512: true },
+  "slh-dsa-sha2-256s": { n: 32, m: 47, h: 64, d: 8, hp: 8, a: 14, k: 22, len1: 64, len: 67, mdLen: 39, treeBytes: 7, leafBytes: 1, treeMask: (1n << 56n) - 1n, leafMask: 255, pkLen: 64, skLen: 128, sigLen: 29792, sha512: true },
+};
+const _SLH_SHA256_IV = new Int32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+const _SLH_SHA256_K = new Int32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const _SLH_W256 = new Int32Array(64), _SLH_S256 = new Int32Array(8), _SLH_B256 = new Uint8Array(64);
+function _slhSha256Compress(s, blk, off) {
+  const W = _SLH_W256, K = _SLH_SHA256_K;
+  for (let i = 0; i < 16; i++) {
+    const j = off + (i << 2);
+    W[i] = (blk[j] << 24) | (blk[j + 1] << 16) | (blk[j + 2] << 8) | blk[j + 3];
+  }
+  for (let i = 16; i < 64; i++) {
+    const w15 = W[i - 15], w2 = W[i - 2];
+    const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+    const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+    W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+  }
+  let a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+  for (let i = 0; i < 64; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + K[i] + W[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  s[0] = (s[0] + a) | 0; s[1] = (s[1] + b) | 0; s[2] = (s[2] + c) | 0; s[3] = (s[3] + d) | 0;
+  s[4] = (s[4] + e) | 0; s[5] = (s[5] + f) | 0; s[6] = (s[6] + g) | 0; s[7] = (s[7] + h) | 0;
+}
+function _slhSha256Fin(s, buf, len, totalBytes, out, outOff, take) {
+  let off = 0;
+  while (off + 64 <= len) { _slhSha256Compress(s, buf, off); off += 64; }
+  const rem = len - off, blk = _SLH_B256;
+  for (let i = 0; i < rem; i++) blk[i] = buf[off + i];
+  blk[rem] = 0x80;
+  if (rem >= 56) { blk.fill(0, rem + 1, 64); _slhSha256Compress(s, blk, 0); blk.fill(0, 0, 56); }
+  else blk.fill(0, rem + 1, 56);
+  const bitHi = Math.floor(totalBytes / 0x20000000) >>> 0, bitLo = (totalBytes << 3) >>> 0;
+  blk[56] = bitHi >>> 24; blk[57] = (bitHi >>> 16) & 255; blk[58] = (bitHi >>> 8) & 255; blk[59] = bitHi & 255;
+  blk[60] = bitLo >>> 24; blk[61] = (bitLo >>> 16) & 255; blk[62] = (bitLo >>> 8) & 255; blk[63] = bitLo & 255;
+  _slhSha256Compress(s, blk, 0);
+  for (let i = 0; i < take; i++) out[outOff + i] = (s[i >> 2] >>> (24 - ((i & 3) << 3))) & 255;
+}
+function _slhSha256(data) {
+  const s = _SLH_S256; s.set(_SLH_SHA256_IV);
+  const out = new Uint8Array(32);
+  _slhSha256Fin(s, data, data.length, data.length, out, 0, 32);
+  return out;
+}
+function _slhHmacSha256(key, msg) {
+  const k = key.length > 64 ? _slhSha256(key) : key;
+  const ipad = new Uint8Array(64 + msg.length), opad = new Uint8Array(96);
+  for (let i = 0; i < 64; i++) { const b = i < k.length ? k[i] : 0; ipad[i] = b ^ 0x36; opad[i] = b ^ 0x5c; }
+  ipad.set(msg, 64); opad.set(_slhSha256(ipad), 64);
+  const res = _slhSha256(opad); ipad.fill(0); opad.fill(0);
+  return res;
+}
+const _SLH_SHA512_IV_H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+const _SLH_SHA512_IV_L = new Uint32Array([0xf3bcc908, 0x84caa73b, 0xfe94f82b, 0x5f1d36f1, 0xade682d1, 0x2b3e6c1f, 0xfb41bd6b, 0x137e2179]);
+const _SLH_SHA512_KH = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  0xca273ece, 0xd186b8c7, 0xeada7dd6, 0xf57d4f7f, 0x06f067aa, 0x0a637dc5, 0x113f9804, 0x1b710b35,
+  0x28db77f5, 0x32caab7b, 0x3c9ebe0a, 0x431d67c4, 0x4cc5d4be, 0x597f299c, 0x5fcb6fab, 0x6c44198c,
+]);
+const _SLH_SHA512_KL = new Uint32Array([
+  0xd728ae22, 0x23ef65cd, 0xec4d3b2f, 0x8189dbbc, 0xf348b538, 0xb605d019, 0xaf194f9b, 0xda6d8118,
+  0xa3030242, 0x45706fbe, 0x4ee4b28c, 0xd5ffb4e2, 0xf27b896f, 0x3b1696b1, 0x25c71235, 0xcf692694,
+  0x9ef14ad2, 0x384f25e3, 0x8b8cd5b5, 0x77ac9c65, 0x592b0275, 0x6ea6e483, 0xbd41fbd4, 0x831153b5,
+  0xee66dfab, 0x2db43210, 0x98fb213f, 0xbeef0ee4, 0x3da88fc2, 0x930aa725, 0xe003826f, 0x0a0e6e70,
+  0x46d22ffc, 0x5c26c926, 0x5ac42aed, 0x9d95b3df, 0x8baf63de, 0x3c77b2a8, 0x47edaee6, 0x1482353b,
+  0x4cf10364, 0xbc423001, 0xd0f89791, 0x0654be30, 0xd6ef5218, 0x5565a910, 0x5771202a, 0x32bbd1b8,
+  0xb8d2d0c8, 0x5141ab53, 0xdf8eeb99, 0xe19b48a8, 0xc5c95a63, 0xe3418acb, 0x7763e373, 0xd6b2b8a3,
+  0x5defb2fc, 0x43172f60, 0xa1f0ab72, 0x1a6439ec, 0x23631e28, 0xde82bde9, 0xb2c67915, 0xe372532b,
+  0xea26619c, 0x21c0c207, 0xcde0eb1e, 0xee6ed178, 0x72176fba, 0xa2c898a6, 0xbef90dae, 0x131c471b,
+  0x23047d84, 0x40c72493, 0x15c9bebc, 0x9c100d4c, 0xcb3e42b6, 0xfc657e2a, 0x3ad6faec, 0x4a475817,
+]);
+const _SLH_W512H = new Uint32Array(80), _SLH_W512L = new Uint32Array(80);
+const _SLH_S512H = new Uint32Array(8), _SLH_S512L = new Uint32Array(8), _SLH_B512 = new Uint8Array(128);
+function _slhSha512Compress(sh, sl, blk, off) {
+  const WH = _SLH_W512H, WL = _SLH_W512L, KH = _SLH_SHA512_KH, KL = _SLH_SHA512_KL;
+  for (let i = 0; i < 16; i++) {
+    const j = off + (i << 3);
+    WH[i] = ((blk[j] << 24) | (blk[j + 1] << 16) | (blk[j + 2] << 8) | blk[j + 3]) >>> 0;
+    WL[i] = ((blk[j + 4] << 24) | (blk[j + 5] << 16) | (blk[j + 6] << 8) | blk[j + 7]) >>> 0;
+  }
+  for (let i = 16; i < 80; i++) {
+    const h15 = WH[i - 15], l15 = WL[i - 15], h2 = WH[i - 2], l2 = WL[i - 2];
+    const s0h = ((h15 >>> 1) | (l15 << 31)) ^ ((h15 >>> 8) | (l15 << 24)) ^ (h15 >>> 7);
+    const s0l = ((l15 >>> 1) | (h15 << 31)) ^ ((l15 >>> 8) | (h15 << 24)) ^ ((l15 >>> 7) | (h15 << 25));
+    const s1h = ((h2 >>> 19) | (l2 << 13)) ^ ((l2 >>> 29) | (h2 << 3)) ^ (h2 >>> 6);
+    const s1l = ((l2 >>> 19) | (h2 << 13)) ^ ((h2 >>> 29) | (l2 << 3)) ^ ((l2 >>> 6) | (h2 << 26));
+    const lo = (WL[i - 16] >>> 0) + (s0l >>> 0) + (WL[i - 7] >>> 0) + (s1l >>> 0);
+    WL[i] = lo >>> 0;
+    WH[i] = ((WH[i - 16] >>> 0) + (s0h >>> 0) + (WH[i - 7] >>> 0) + (s1h >>> 0) + Math.floor(lo / 0x100000000)) >>> 0;
+  }
+  let ah = sh[0], al = sl[0], bh = sh[1], bl = sl[1], ch = sh[2], cl = sl[2], dh = sh[3], dl = sl[3];
+  let eh = sh[4], el = sl[4], fh = sh[5], fl = sl[5], gh = sh[6], gl = sl[6], hh = sh[7], hl = sl[7];
+  for (let i = 0; i < 80; i++) {
+    const S1h = ((eh >>> 14) | (el << 18)) ^ ((eh >>> 18) | (el << 14)) ^ ((el >>> 9) | (eh << 23));
+    const S1l = ((el >>> 14) | (eh << 18)) ^ ((el >>> 18) | (eh << 14)) ^ ((eh >>> 9) | (el << 23));
+    const chh = (eh & fh) ^ (~eh & gh), chl = (el & fl) ^ (~el & gl);
+    const t1l = (hl >>> 0) + (S1l >>> 0) + (chl >>> 0) + (KL[i] >>> 0) + (WL[i] >>> 0);
+    const t1h = ((hh >>> 0) + (S1h >>> 0) + (chh >>> 0) + (KH[i] >>> 0) + (WH[i] >>> 0) + Math.floor(t1l / 0x100000000)) >>> 0;
+    const S0h = ((ah >>> 28) | (al << 4)) ^ ((al >>> 2) | (ah << 30)) ^ ((al >>> 7) | (ah << 25));
+    const S0l = ((al >>> 28) | (ah << 4)) ^ ((ah >>> 2) | (al << 30)) ^ ((ah >>> 7) | (al << 25));
+    const majh = (ah & bh) ^ (ah & ch) ^ (bh & ch), majl = (al & bl) ^ (al & cl) ^ (bl & cl);
+    const t2l = (S0l >>> 0) + (majl >>> 0);
+    const t2h = ((S0h >>> 0) + (majh >>> 0) + (t2l >= 0x100000000 ? 1 : 0)) >>> 0;
+    hh = gh; hl = gl; gh = fh; gl = fl; fh = eh; fl = el;
+    const nel = (dl >>> 0) + (t1l >>> 0);
+    el = nel >>> 0; eh = ((dh >>> 0) + t1h + (nel >= 0x100000000 ? 1 : 0)) >>> 0;
+    dh = ch; dl = cl; ch = bh; cl = bl; bh = ah; bl = al;
+    const nal = (t1l >>> 0) + (t2l >>> 0);
+    al = nal >>> 0; ah = (t1h + t2h + (nal >= 0x100000000 ? 1 : 0)) >>> 0;
+  }
+  const add = (i, vh, vl) => { const lo = (sl[i] >>> 0) + (vl >>> 0); sl[i] = lo >>> 0; sh[i] = ((sh[i] >>> 0) + (vh >>> 0) + (lo >= 0x100000000 ? 1 : 0)) >>> 0; };
+  add(0, ah, al); add(1, bh, bl); add(2, ch, cl); add(3, dh, dl);
+  add(4, eh, el); add(5, fh, fl); add(6, gh, gl); add(7, hh, hl);
+}
+function _slhSha512Fin(sh, sl, buf, len, totalBytes, out, outOff, take) {
+  let off = 0;
+  while (off + 128 <= len) { _slhSha512Compress(sh, sl, buf, off); off += 128; }
+  const rem = len - off, blk = _SLH_B512;
+  for (let i = 0; i < rem; i++) blk[i] = buf[off + i];
+  blk[rem] = 0x80;
+  if (rem >= 112) { blk.fill(0, rem + 1, 128); _slhSha512Compress(sh, sl, blk, 0); blk.fill(0, 0, 120); }
+  else blk.fill(0, rem + 1, 120);
+  const bitHi = Math.floor(totalBytes / 0x20000000) >>> 0, bitLo = (totalBytes << 3) >>> 0;
+  blk[120] = bitHi >>> 24; blk[121] = (bitHi >>> 16) & 255; blk[122] = (bitHi >>> 8) & 255; blk[123] = bitHi & 255;
+  blk[124] = bitLo >>> 24; blk[125] = (bitLo >>> 16) & 255; blk[126] = (bitLo >>> 8) & 255; blk[127] = bitLo & 255;
+  _slhSha512Compress(sh, sl, blk, 0);
+  for (let i = 0; i < take; i++) {
+    const w = i >> 3, b = i & 7;
+    out[outOff + i] = ((b < 4 ? sh[w] : sl[w]) >>> (24 - ((b & 3) << 3))) & 255;
+  }
+}
+function _slhSha512(data) {
+  const sh = _SLH_S512H, sl = _SLH_S512L; sh.set(_SLH_SHA512_IV_H); sl.set(_SLH_SHA512_IV_L);
+  const out = new Uint8Array(64);
+  _slhSha512Fin(sh, sl, data, data.length, data.length, out, 0, 64);
+  return out;
+}
+function _slhHmacSha512(key, msg) {
+  const k = key.length > 128 ? _slhSha512(key) : key;
+  const ipad = new Uint8Array(128 + msg.length), opad = new Uint8Array(192);
+  for (let i = 0; i < 128; i++) { const b = i < k.length ? k[i] : 0; ipad[i] = b ^ 0x36; opad[i] = b ^ 0x5c; }
+  ipad.set(msg, 128); opad.set(_slhSha512(ipad), 128);
+  const res = _slhSha512(opad); ipad.fill(0); opad.fill(0);
+  return res;
+}
+function _slhSuite(sp, pkSeed) {
+  const n = sp.n;
+  const mid256 = new Int32Array(_SLH_SHA256_IV), p256 = new Uint8Array(64);
+  p256.set(pkSeed.subarray(0, n), 0);
+  _slhSha256Compress(mid256, p256, 0);
+  let mid512H = null, mid512L = null;
+  if (sp.sha512) {
+    mid512H = new Uint32Array(_SLH_SHA512_IV_H); mid512L = new Uint32Array(_SLH_SHA512_IV_L);
+    const p512 = new Uint8Array(128); p512.set(pkSeed.subarray(0, n), 0);
+    _slhSha512Compress(mid512H, mid512L, p512, 0);
+  }
+  const tBuf = new Uint8Array(22 + sp.len * n), hBuf = new Uint8Array(22 + 2 * n);
+  const h256Mid = (adrs, data, dataOff, dataLen, out, outOff) => {
+    const s = _SLH_S256; s.set(mid256); hBuf.set(adrs, 0);
+    for (let i = 0; i < dataLen; i++) hBuf[22 + i] = data[dataOff + i];
+    _slhSha256Fin(s, hBuf, 22 + dataLen, 64 + 22 + dataLen, out, outOff, n);
+  };
+  const h512Mid = (adrs, buf, len, out, outOff) => {
+    const sh = _SLH_S512H, sl = _SLH_S512L; sh.set(mid512H); sl.set(mid512L); buf.set(adrs, 0);
+    _slhSha512Fin(sh, sl, buf, len, 128 + len, out, outOff, n);
+  };
+  const F = (adrs, src, srcOff, out, outOff) => h256Mid(adrs, src, srcOff, n, out, outOff);
+  const PRF = (skSeed, adrs, out, outOff) => { h256Mid(adrs, skSeed, 0, n, out, outOff); hBuf.fill(0, 22, 22 + n); };
+  const H = (adrs, l, lOff, r, rOff, out, outOff) => {
+    for (let i = 0; i < n; i++) { hBuf[22 + i] = l[lOff + i]; hBuf[22 + n + i] = r[rOff + i]; }
+    if (!sp.sha512) { const s = _SLH_S256; s.set(mid256); hBuf.set(adrs, 0); _slhSha256Fin(s, hBuf, 22 + 2 * n, 64 + 22 + 2 * n, out, outOff, n); }
+    else h512Mid(adrs, hBuf, 22 + 2 * n, out, outOff);
+  };
+  const TL = (adrs, items, count, out, outOff) => {
+    const bl = count * n; tBuf.set(adrs, 0); tBuf.set(items.subarray(0, bl), 22);
+    if (!sp.sha512) { const s = _SLH_S256; s.set(mid256); _slhSha256Fin(s, tBuf, 22 + bl, 64 + 22 + bl, out, outOff, n); }
+    else h512Mid(adrs, tBuf, 22 + bl, out, outOff);
+  };
+  const putU32 = (a, off, v) => { a[off] = (v >>> 24) & 255; a[off + 1] = (v >>> 16) & 255; a[off + 2] = (v >>> 8) & 255; a[off + 3] = v & 255; };
+  const getU32 = (a, off) => ((a[off] << 24) | (a[off + 1] << 16) | (a[off + 2] << 8) | a[off + 3]) >>> 0;
+  const setTree = (a, t) => { putU32(a, 1, Number((t >> 32n) & 0xffffffffn)); putU32(a, 5, Number(t & 0xffffffffn)); };
+  const setTypeClear = (a, typ) => { a[9] = typ; a.fill(0, 10, 22); };
+  const base2b = (x, b, out, count) => {
+    let bits = 0, idx = 0, total = 0; const mask = (1 << b) - 1;
+    for (let i = 0; i < count; i++) {
+      while (bits < b) { total = (total << 8) | x[idx++]; bits += 8; }
+      bits -= b; out[i] = (total >>> bits) & mask; total &= (1 << bits) - 1;
+    }
+  };
+  const wotsTmp = new Uint8Array(sp.len * n), wotsBuf = new Uint8Array(n), wotsIdx = new Uint16Array(sp.len);
+  const wotsMsg = (m, out) => {
+    base2b(m, 4, out, sp.len1);
+    let csum = 0; for (let i = 0; i < sp.len1; i++) csum += 15 - out[i];
+    csum <<= 4;
+    base2b(Uint8Array.of((csum >>> 8) & 255, csum & 255), 4, out.subarray(sp.len1), 3);
+  };
+  const wotsChain = (buf, off, start, steps, adrs) => {
+    for (let j = start; j < start + steps; j++) { putU32(adrs, 18, j); F(adrs, buf, off, buf, off); }
+  };
+  const wotsPKGen = (skSeed, adrs, out, outOff) => {
+    const kp = getU32(adrs, 10), skAdrs = new Uint8Array(adrs), a = new Uint8Array(adrs);
+    setTypeClear(skAdrs, 5); putU32(skAdrs, 10, kp);
+    for (let i = 0; i < sp.len; i++) {
+      putU32(skAdrs, 14, i); putU32(a, 14, i);
+      PRF(skSeed, skAdrs, wotsTmp, i * n);
+      wotsChain(wotsTmp, i * n, 0, 15, a);
+    }
+    const pkAdrs = new Uint8Array(adrs); setTypeClear(pkAdrs, 1); putU32(pkAdrs, 10, kp);
+    TL(pkAdrs, wotsTmp, sp.len, out, outOff);
+  };
+  const wotsSign = (dst, dstOff, m, skSeed, adrs) => {
+    wotsMsg(m, wotsIdx);
+    const kp = getU32(adrs, 10), skAdrs = new Uint8Array(adrs), a = new Uint8Array(adrs);
+    setTypeClear(skAdrs, 5); putU32(skAdrs, 10, kp);
+    for (let i = 0; i < sp.len; i++) {
+      putU32(skAdrs, 14, i); putU32(a, 14, i);
+      PRF(skSeed, skAdrs, wotsBuf, 0);
+      wotsChain(wotsBuf, 0, 0, wotsIdx[i], a);
+      dst.set(wotsBuf, dstOff + i * n); wotsBuf.fill(0);
+    }
+  };
+  const wotsPKFromSig = (sig, sigOff, m, adrs, out, outOff) => {
+    wotsMsg(m, wotsIdx);
+    const kp = getU32(adrs, 10), a = new Uint8Array(adrs);
+    for (let i = 0; i < sp.len; i++) {
+      putU32(a, 14, i); const mi = wotsIdx[i];
+      wotsTmp.set(sig.subarray(sigOff + i * n, sigOff + (i + 1) * n), i * n);
+      wotsChain(wotsTmp, i * n, mi, 15 - mi, a);
+    }
+    const pkAdrs = new Uint8Array(adrs); setTypeClear(pkAdrs, 1); putU32(pkAdrs, 10, kp);
+    TL(pkAdrs, wotsTmp, sp.len, out, outOff);
+  };
+  const xmssNode = (skSeed, node, height, adrs, out, outOff) => {
+    if (height === 0) { const a = new Uint8Array(adrs); putU32(a, 10, node); wotsPKGen(skSeed, a, out, outOff); return; }
+    const l = new Uint8Array(n), r = new Uint8Array(n);
+    xmssNode(skSeed, node * 2, height - 1, adrs, l, 0);
+    xmssNode(skSeed, node * 2 + 1, height - 1, adrs, r, 0);
+    const ta = new Uint8Array(adrs); setTypeClear(ta, 2); putU32(ta, 14, height); putU32(ta, 18, node);
+    H(ta, l, 0, r, 0, out, outOff);
+  };
+  const xmssSign = (dst, dstOff, m, skSeed, idx, adrs) => {
+    const a = new Uint8Array(adrs); putU32(a, 10, idx);
+    const wb = sp.len * n; wotsSign(dst, dstOff, m, skSeed, a);
+    let cur = idx;
+    for (let j = 0; j < sp.hp; j++) { xmssNode(skSeed, cur ^ 1, j, adrs, dst, dstOff + wb + j * n); cur >>>= 1; }
+  };
+  const xmssPKFromSig = (idx, sig, sigOff, m, adrs, out, outOff) => {
+    const a = new Uint8Array(adrs); putU32(a, 10, idx);
+    const wb = sp.len * n, node = new Uint8Array(n);
+    wotsPKFromSig(sig, sigOff, m, a, node, 0);
+    const ta = new Uint8Array(adrs); setTypeClear(ta, 2);
+    let cur = idx;
+    for (let j = 0; j < sp.hp; j++) {
+      putU32(ta, 14, j + 1); const rem = cur & 1; cur >>>= 1; putU32(ta, 18, cur);
+      const aOff = sigOff + wb + j * n;
+      if (rem === 0) H(ta, node, 0, sig, aOff, node, 0); else H(ta, sig, aOff, node, 0, node, 0);
+    }
+    out.set(node, outOff);
+  };
+  const forsSKGen = (skSeed, adrs, idx, out, outOff) => {
+    const kp = getU32(adrs, 10), pa = new Uint8Array(adrs);
+    setTypeClear(pa, 6); putU32(pa, 10, kp); putU32(pa, 18, idx);
+    PRF(skSeed, pa, out, outOff);
+  };
+  const forsNode = (skSeed, i, z, adrs, out, outOff) => {
+    if (z === 0) {
+      const sk = new Uint8Array(n); forsSKGen(skSeed, adrs, i, sk, 0);
+      const a = new Uint8Array(adrs); putU32(a, 14, 0); putU32(a, 18, i);
+      F(a, sk, 0, out, outOff); sk.fill(0); return;
+    }
+    const l = new Uint8Array(n), r = new Uint8Array(n);
+    forsNode(skSeed, i * 2, z - 1, adrs, l, 0); forsNode(skSeed, i * 2 + 1, z - 1, adrs, r, 0);
+    const a = new Uint8Array(adrs); putU32(a, 14, z); putU32(a, 18, i);
+    H(a, l, 0, r, 0, out, outOff);
+  };
+  const forsIndices = new Uint16Array(sp.k), forsRoots = new Uint8Array(sp.k * n);
+  const forsSign = (dst, dstOff, md, skSeed, adrs) => {
+    base2b(md, sp.a, forsIndices, sp.k);
+    const step = (sp.a + 1) * n;
+    for (let i = 0; i < sp.k; i++) {
+      const base = dstOff + i * step, idx = (i << sp.a) + forsIndices[i];
+      forsSKGen(skSeed, adrs, idx, dst, base);
+      for (let j = 0; j < sp.a; j++) {
+        const sib = (forsIndices[i] >>> j) ^ 1;
+        forsNode(skSeed, (i << (sp.a - j)) + sib, j, adrs, dst, base + (j + 1) * n);
+      }
+    }
+  };
+  const forsPKFromSig = (sig, sigOff, md, adrs, out, outOff) => {
+    base2b(md, sp.a, forsIndices, sp.k);
+    const step = (sp.a + 1) * n, node = new Uint8Array(n), a = new Uint8Array(adrs);
+    for (let i = 0; i < sp.k; i++) {
+      const base = sigOff + i * step; let ti = (i << sp.a) + forsIndices[i];
+      putU32(a, 14, 0); putU32(a, 18, ti); F(a, sig, base, node, 0);
+      for (let j = 0; j < sp.a; j++) {
+        putU32(a, 14, j + 1); ti >>>= 1; putU32(a, 18, ti);
+        const aOff = base + (j + 1) * n;
+        if (((forsIndices[i] >>> j) & 1) === 0) H(a, node, 0, sig, aOff, node, 0); else H(a, sig, aOff, node, 0, node, 0);
+      }
+      forsRoots.set(node, i * n);
+    }
+    const kp = getU32(adrs, 10), ra = new Uint8Array(adrs);
+    setTypeClear(ra, 4); putU32(ra, 10, kp);
+    TL(ra, forsRoots, sp.k, out, outOff);
+  };
+  const prfMsg = (skPrf, optRand, mp) => {
+    const inp = new Uint8Array(optRand.length + mp.length);
+    inp.set(optRand, 0); inp.set(mp, optRand.length);
+    const mac = sp.sha512 ? _slhHmacSha512(skPrf, inp) : _slhHmacSha256(skPrf, inp);
+    const out = mac.slice(0, n); mac.fill(0); inp.fill(0);
+    return out;
+  };
+  const hMsg = (R, pkSeed2, pkRoot, mp) => {
+    const inp = new Uint8Array(3 * n + mp.length);
+    inp.set(R, 0); inp.set(pkSeed2, n); inp.set(pkRoot, 2 * n); inp.set(mp, 3 * n);
+    const inner = sp.sha512 ? _slhSha512(inp) : _slhSha256(inp);
+    const hLen = inner.length, seed = new Uint8Array(2 * n + hLen + 4);
+    seed.set(R, 0); seed.set(pkSeed2, n); seed.set(inner, 2 * n);
+    const out = new Uint8Array(sp.m);
+    for (let off = 0, ctr = 0; off < sp.m; off += hLen, ctr++) {
+      putU32(seed, seed.length - 4, ctr);
+      const blk = sp.sha512 ? _slhSha512(seed) : _slhSha256(seed);
+      out.set(blk.subarray(0, Math.min(hLen, sp.m - off)), off);
+    }
+    return out;
+  };
+  const splitDigest = digest => {
+    const md = digest.subarray(0, sp.mdLen);
+    let idxTree = 0n; for (let i = 0; i < sp.treeBytes; i++) idxTree = (idxTree << 8n) | BigInt(digest[sp.mdLen + i]);
+    idxTree &= sp.treeMask;
+    let idxLeaf = 0; for (let i = 0; i < sp.leafBytes; i++) idxLeaf = (idxLeaf << 8) | digest[sp.mdLen + sp.treeBytes + i];
+    idxLeaf &= sp.leafMask;
+    return { md, idxTree, idxLeaf };
+  };
+  return { xmssNode, xmssSign, xmssPKFromSig, forsSign, forsPKFromSig, prfMsg, hMsg, splitDigest, setTree, setTypeClear, putU32 };
+}
+function _slhPureMsg(msg, ctx) {
+  const ctxB = typeof ctx === "string" ? enc.encode(ctx) : (ctx || new Uint8Array(0));
+  if (ctxB.length > 255) throw new Error("slh-dsa context > 255 bytes");
+  const msgB = typeof msg === "string" ? enc.encode(msg) : msg;
+  const out = new Uint8Array(2 + ctxB.length + msgB.length);
+  out[0] = 0x00; out[1] = ctxB.length; out.set(ctxB, 2); out.set(msgB, 2 + ctxB.length);
+  return out;
+}
+function slhKeygen(alg, seed = null) {
+  const sp = SLH_PARAMS[alg];
+  if (!sp) throw new Error("unsupported slh-dsa alg");
+  const n = sp.n, s = seed || crypto.getRandomValues(new Uint8Array(3 * n));
+  if (s.length !== 3 * n) throw new Error("bad slh-dsa seed length");
+  const skSeed = s.subarray(0, n), skPrf = s.subarray(n, 2 * n), pkSeed = s.subarray(2 * n, 3 * n);
+  const suite = _slhSuite(sp, pkSeed), adrs = new Uint8Array(22); adrs[0] = sp.d - 1;
+  const pkRoot = new Uint8Array(n); suite.xmssNode(skSeed, 0, sp.hp, adrs, pkRoot, 0);
+  const pk = new Uint8Array(2 * n); pk.set(pkSeed, 0); pk.set(pkRoot, n);
+  const sk = new Uint8Array(4 * n); sk.set(skSeed, 0); sk.set(skPrf, n); sk.set(pkSeed, 2 * n); sk.set(pkRoot, 3 * n);
+  return { alg, pk, sk };
+}
+function slhSign(alg, sk, msg, ctx = SLH_ID_CTX, optRand = null) {
+  const sp = SLH_PARAMS[alg];
+  if (!sp || !(sk instanceof Uint8Array) || sk.length !== sp.skLen) throw new Error("bad slh-dsa sk");
+  const n = sp.n;
+  const skSeed = sk.subarray(0, n), skPrf = sk.subarray(n, 2 * n), pkSeed = sk.subarray(2 * n, 3 * n), pkRoot = sk.subarray(3 * n, 4 * n);
+  const randOpt = optRand || crypto.getRandomValues(new Uint8Array(n));
+  if (randOpt.length !== n) throw new Error("bad optRand length");
+  const suite = _slhSuite(sp, pkSeed), mp = _slhPureMsg(msg, ctx);
+  const R = suite.prfMsg(skPrf, randOpt, mp), digest = suite.hMsg(R, pkSeed, pkRoot, mp);
+  const { md, idxTree, idxLeaf } = suite.splitDigest(digest);
+  const sig = new Uint8Array(sp.sigLen); sig.set(R, 0);
+  const forsAdrs = new Uint8Array(22); suite.setTree(forsAdrs, idxTree); suite.setTypeClear(forsAdrs, 3); suite.putU32(forsAdrs, 10, idxLeaf);
+  const forsLen = sp.k * (sp.a + 1) * n;
+  suite.forsSign(sig, n, md, skSeed, forsAdrs);
+  const forsPK = new Uint8Array(n); suite.forsPKFromSig(sig, n, md, forsAdrs, forsPK, 0);
+  const htOff = n + forsLen, xmssSize = (sp.len + sp.hp) * n, adrs = new Uint8Array(22);
+  let curTree = idxTree, curLeaf = idxLeaf; suite.setTree(adrs, curTree);
+  suite.xmssSign(sig, htOff, forsPK, skSeed, curLeaf, adrs);
+  const root = new Uint8Array(n); suite.xmssPKFromSig(curLeaf, sig, htOff, forsPK, adrs, root, 0);
+  const hpBig = BigInt(sp.hp);
+  for (let j = 1; j < sp.d; j++) {
+    curLeaf = Number(curTree & BigInt(sp.leafMask)); curTree >>= hpBig;
+    adrs[0] = j; suite.setTree(adrs, curTree);
+    const off = htOff + j * xmssSize;
+    suite.xmssSign(sig, off, root, skSeed, curLeaf, adrs);
+    if (j !== sp.d - 1) suite.xmssPKFromSig(curLeaf, sig, off, root, adrs, root, 0);
+  }
+  return sig;
+}
+function slhVerify(alg, pk, sig, msg, ctx = SLH_ID_CTX) {
+  const sp = SLH_PARAMS[alg];
+  if (!sp || !(pk instanceof Uint8Array) || pk.length !== sp.pkLen || !(sig instanceof Uint8Array) || sig.length !== sp.sigLen) return false;
+  const n = sp.n, pkSeed = pk.subarray(0, n), pkRoot = pk.subarray(n, 2 * n);
+  const suite = _slhSuite(sp, pkSeed), mp = _slhPureMsg(msg, ctx);
+  const R = sig.subarray(0, n), forsLen = sp.k * (sp.a + 1) * n;
+  const digest = suite.hMsg(R, pkSeed, pkRoot, mp), { md, idxTree, idxLeaf } = suite.splitDigest(digest);
+  const forsAdrs = new Uint8Array(22); suite.setTree(forsAdrs, idxTree); suite.setTypeClear(forsAdrs, 3); suite.putU32(forsAdrs, 10, idxLeaf);
+  const forsPK = new Uint8Array(n); suite.forsPKFromSig(sig, n, md, forsAdrs, forsPK, 0);
+  const htOff = n + forsLen, xmssSize = (sp.len + sp.hp) * n, adrs = new Uint8Array(22);
+  let curTree = idxTree, curLeaf = idxLeaf; suite.setTree(adrs, curTree);
+  const root = new Uint8Array(n); suite.xmssPKFromSig(curLeaf, sig, htOff, forsPK, adrs, root, 0);
+  const hpBig = BigInt(sp.hp);
+  for (let j = 1; j < sp.d; j++) {
+    curLeaf = Number(curTree & BigInt(sp.leafMask)); curTree >>= hpBig;
+    adrs[0] = j; suite.setTree(adrs, curTree);
+    suite.xmssPKFromSig(curLeaf, sig, htOff + j * xmssSize, root, adrs, root, 0);
+  }
+  let diff = 0; for (let i = 0; i < n; i++) diff |= root[i] ^ pkRoot[i];
+  return diff === 0;
+}
+const isSLHDSAAlg = alg => Boolean(SLH_PARAMS[alg]);
+const normalizeOwnerAlg = alg => (typeof alg === "string" && alg.trim()) ? alg.trim() : "ed25519";
+
 const sha256 = async x => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof x === "string" ? enc.encode(x) : x));
 const KEYGEN = { ed25519: { name: "Ed25519" }, p256: { name: "ECDSA", namedCurve: "P-256" } };
 const SIGN = { ed25519: { name: "Ed25519" }, p256: { name: "ECDSA", hash: "SHA-256" } };
-const KEYLEN = { ed25519: 32, p256: 65 };
+const KEYLEN = { ed25519: 32, p256: 65, "slh-dsa-sha2-128f": 32, "slh-dsa-sha2-192s": 48, "slh-dsa-sha2-256s": 64 };
+const V4_ALG_TO_BYTE = { ed25519: 0x01, p256: 0x02, "slh-dsa-sha2-128f": 0x11, "slh-dsa-sha2-192s": 0x12, "slh-dsa-sha2-256s": 0x13 };
+const V4_BYTE_TO_ALG = { 0x01: "ed25519", 0x02: "p256", 0x11: "slh-dsa-sha2-128f", 0x12: "slh-dsa-sha2-192s", 0x13: "slh-dsa-sha2-256s" };
+const V4_PQ_OWNER_BYTE_TO_ALG = { 0x11: "slh-dsa-sha2-128f", 0x12: "slh-dsa-sha2-192s", 0x13: "slh-dsa-sha2-256s" };
 
-async function newDeviceKey() { // non-extractable: this page can sign with it, nothing can read it out
+async function newDeviceKey() { // stateless PQ SLH-DSA-SHA2-128f by default; legacy WebCrypto fallback when PREFER_SLHDSA=false
+  if (PREFER_SLHDSA) {
+    const { pk, sk } = slhKeygen("slh-dsa-sha2-128f");
+    return { alg: "slh-dsa-sha2-128f", key: b64(pk), sk };
+  }
   for (const alg of PREFER_ED25519 ? ["ed25519", "p256"] : ["p256"]) {
     try {
       const k = await crypto.subtle.generateKey(KEYGEN[alg], false, ["sign", "verify"]);
@@ -48,11 +494,19 @@ async function newDeviceKey() { // non-extractable: this page can sign with it, 
   }
   throw new Error("This browser can't make a device key.");
 }
-const sign = async (dev, msg) => b64(new Uint8Array(await crypto.subtle.sign(SIGN[dev.alg], dev.priv, enc.encode(msg))));
-async function verifyOwner(key, sig, msg) { // the owner always signs with Ed25519
+const sign = async (dev, msg) => {
+  if (isSLHDSAAlg(dev.alg)) {
+    const sk = dev.sk instanceof Uint8Array ? dev.sk : unb64(dev.sk);
+    return b64(slhSign(dev.alg, sk, msg, SLH_ID_CTX));
+  }
+  return b64(new Uint8Array(await crypto.subtle.sign(SIGN[dev.alg], dev.priv, enc.encode(msg))));
+};
+async function verifyOwner(key, sig, msg, alg = "ed25519") {
   try {
+    const a = normalizeOwnerAlg(alg);
     const raw = unb64(key), s = unb64(sig);
-    if (raw.length !== 32 || s.length !== 64) return false;
+    if (isSLHDSAAlg(a)) return slhVerify(a, raw, s, msg, SLH_ID_CTX);
+    if (a !== "ed25519" || raw.length !== 32 || s.length !== 64) return false;
     const k = await crypto.subtle.importKey("raw", raw, KEYGEN.ed25519, false, ["verify"]);
     return await crypto.subtle.verify(SIGN.ed25519, k, s, enc.encode(msg));
   } catch { return false; }
@@ -75,12 +529,19 @@ function parseFragmentInvite(hash) {
   const raw = unb64u(s);
   if (raw.length === 65 && (raw[0] === 1 || raw[0] === 2)) {
     return { v: 3, type: raw[0] === 1 ? "qr" : "link", tag: raw[0], projectID: hex(raw.slice(1, 17)),
-      secret: b64(raw.slice(17, 33)), ownerKey: b64(raw.slice(33, 65)) };
+      secret: b64(raw.slice(17, 33)), ownerAlg: "ed25519", ownerKey: b64(raw.slice(33, 65)) };
   }
   if (raw.length === 81 && (raw[0] === 0x11 || raw[0] === 0x12 || raw[0] === 0x13)) {
     const type = raw[0] === 0x11 ? "qr" : raw[0] === 0x12 ? "link" : "reseed";
     return { v: 4, type, tag: raw[0], projectID: hex(raw.slice(1, 17)),
-      secret: b64(raw.slice(17, 49)), ownerKey: b64(raw.slice(49, 81)) };
+      secret: b64(raw.slice(17, 49)), ownerAlg: "ed25519", ownerKey: b64(raw.slice(49, 81)) };
+  }
+  if ((raw.length === 82 || raw.length === 98 || raw.length === 114) && (raw[0] === 0x11 || raw[0] === 0x12 || raw[0] === 0x13)) {
+    const ownerAlg = V4_PQ_OWNER_BYTE_TO_ALG[raw[49]];
+    if (!ownerAlg || 50 + KEYLEN[ownerAlg] !== raw.length) throw new Error("this invite link is damaged");
+    const type = raw[0] === 0x11 ? "qr" : raw[0] === 0x12 ? "link" : "reseed";
+    return { v: 4, type, tag: raw[0], projectID: hex(raw.slice(1, 17)),
+      secret: b64(raw.slice(17, 49)), ownerAlg, ownerKey: b64(raw.slice(50)) };
   }
   if (raw.length >= 2 + 32 + 32 + 1 && raw[0] === 0x14) {
     return { v: 4, type: "vouch", tag: 0x14, raw: s };
@@ -239,6 +700,8 @@ async function sealInvite(secret, seal, nonce) {
   const aad = await inviteAAD(seal.guestID, seal.ownerID, seal.projectID);
   const plain = { v: 3, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
     project_id: seal.projectID, project_name: seal.projectName, nonce: seal.nonce, via: seal.via };
+  const ownerAlg = normalizeOwnerAlg(seal.ownerAlg);
+  if (ownerAlg !== "ed25519") plain.owner_alg = ownerAlg;
   if (seal.vouchFrom) plain.vouch_from = seal.vouchFrom;
   const k = await crypto.subtle.importKey("raw", await sealKey(secret), "AES-GCM", false, ["encrypt"]);
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 }, k, enc.encode(JSON.stringify(plain))));
@@ -253,12 +716,13 @@ async function openInvite(secret, blob, guestID, ownerID, projectID) {
     const plain = dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: aad, tagLength: 128 }, k, raw.slice(12))));
     const s = JSON.parse(plain);
     if (!s || s.v !== 3 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
-    if (typeof s.owner_key !== "string" || await accountID("ed25519", s.owner_key) !== ownerID) return null;
+    const ownerAlg = normalizeOwnerAlg(s.owner_alg);
+    if ((ownerAlg !== "ed25519" && !isSLHDSAAlg(ownerAlg)) || typeof s.owner_key !== "string" || unb64(s.owner_key).length !== KEYLEN[ownerAlg] || await accountID(ownerAlg, s.owner_key) !== ownerID) return null;
     if (typeof s.owner_name !== "string" || !s.owner_name || typeof s.project_name !== "string" || !s.project_name) return null;
     if (typeof s.nonce !== "string" || unb64(s.nonce).length !== 16) return null;
     if (!["code", "qr", "vouch"].includes(s.via)) return null;
     if (s.via !== "vouch" && s.vouch_from) return null;
-    return { ...s, guest_id: guestID };
+    return { ...s, owner_alg: ownerAlg, guest_id: guestID };
   } catch { return null; }
 }
 
@@ -571,6 +1035,8 @@ async function sealInviteV4(secret, seal, nonce) {
   const aad = await inviteAADV4(seal.guestID, seal.ownerID, seal.projectID);
   const plain = { v: 4, owner_id: seal.ownerID, owner_key: seal.ownerKey, owner_name: seal.ownerName,
     project_id: seal.projectID, project_name: seal.projectName, nonce: seal.nonce, via: seal.via };
+  const ownerAlg = normalizeOwnerAlg(seal.ownerAlg);
+  if (ownerAlg !== "ed25519") plain.owner_alg = ownerAlg;
   if (seal.vouchFrom) plain.vouch_from = seal.vouchFrom;
   const keyBytes = await v4DeriveInviteSealKey(secret);
   try {
@@ -591,17 +1057,18 @@ async function openInviteV4(secret, blob, guestID, ownerID, projectID) {
     const plain = dec.decode(new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: aad, tagLength: 128 }, k, raw.slice(12))));
     const s = JSON.parse(plain);
     if (!s || s.v !== 4 || s.owner_id !== ownerID || s.project_id !== projectID) return null;
-    if (typeof s.owner_key !== "string" || await accountID("ed25519", s.owner_key) !== ownerID) return null;
+    const ownerAlg = normalizeOwnerAlg(s.owner_alg);
+    if ((ownerAlg !== "ed25519" && !isSLHDSAAlg(ownerAlg)) || typeof s.owner_key !== "string" || unb64(s.owner_key).length !== KEYLEN[ownerAlg] || await accountID(ownerAlg, s.owner_key) !== ownerID) return null;
     if (typeof s.owner_name !== "string" || !s.owner_name || typeof s.project_name !== "string" || !s.project_name) return null;
     if (typeof s.nonce !== "string" || unb64(s.nonce).length !== 16) return null;
     if (!["code", "qr", "vouch", "reseed"].includes(s.via)) return null;
     if (s.via !== "vouch" && s.vouch_from) return null;
-    return { ...s, guest_id: guestID };
+    return { ...s, owner_alg: ownerAlg, guest_id: guestID };
   } catch { return null; }
   finally { zeroBytes(keyBytes); }
 }
 function packVouchQRV4({ alg, key, secret, label = "" }) {
-  const algByte = alg === "ed25519" ? 0x01 : alg === "p256" ? 0x02 : 0;
+  const algByte = V4_ALG_TO_BYTE[alg] || 0;
   if (!algByte) throw new Error("unsupported vouch algorithm");
   const rawKey = unb64(key);
   if (rawKey.length !== KEYLEN[alg]) throw new Error("bad vouch key length");
@@ -618,7 +1085,7 @@ async function parseVouchQRV4(payload) {
   if (hashIdx >= 0) s = s.slice(hashIdx + 1);
   const raw = unb64u(s);
   if (raw.length < 2 + V4_SECRET_BYTES + 32 + 1 || raw[0] !== 0x14) throw new Error("not a v4 vouch QR");
-  const alg = raw[1] === 0x01 ? "ed25519" : raw[1] === 0x02 ? "p256" : null;
+  const alg = V4_BYTE_TO_ALG[raw[1]] || null;
   if (!alg) throw new Error("unknown vouch key algorithm");
   const keyLen = KEYLEN[alg], minLen = 2 + V4_SECRET_BYTES + keyLen + 1;
   if (raw.length < minLen) throw new Error("v4 vouch QR too short");
@@ -1739,9 +2206,10 @@ async function handleVouchFragment(f) {
   await addDevice();
 }
 async function handleGuestQR(f) {
-  const ownerID = await accountID("ed25519", f.ownerKey);
+  const ownerAlg = normalizeOwnerAlg(f.ownerAlg);
+  const ownerID = await accountID(ownerAlg, f.ownerKey);
   const pin = await dbGet("pins", pinKey(ownerID));
-  if (pin && pin.key !== f.ownerKey) { note(say("key-changed", pin.ownerName || ""), true); return; }
+  if (pin && (pin.key !== f.ownerKey || normalizeOwnerAlg(pin.ownerAlg) !== ownerAlg)) { note(say("key-changed", pin.ownerName || ""), true); return; }
   const isV4 = f.v === 4;
   const key = ownerID + "/" + f.projectID;
   const a = accepted[key];
@@ -1758,7 +2226,7 @@ async function handleGuestQR(f) {
   const id = isV4 ? await v4InviteID(unb64(f.secret)) : await qrInviteID(f.secret);
   let p = qrFind(id);
   if (!p) {
-    p = { inviteID: id, v: isV4 ? 4 : 3, mode: f.type, ownerID, projectID: f.projectID, ownerKey: f.ownerKey,
+    p = { inviteID: id, v: isV4 ? 4 : 3, mode: f.type, ownerID, projectID: f.projectID, ownerAlg, ownerKey: f.ownerKey,
       secret: f.secret, created: Date.now(), expires: Date.now() + QR_TTL_MS, state: "asking", sentAt: 0 };
     qrPending.push(p);
   }
@@ -1799,12 +2267,13 @@ async function qrSendClaim(id) {
   renderBoards();
 }
 async function qrTakeReply(p, inv, seal) {
-  if (!p.ownerKey || seal.owner_key !== p.ownerKey) {
+  const sealAlg = normalizeOwnerAlg(seal.owner_alg);
+  if (!p.ownerKey || seal.owner_key !== p.ownerKey || sealAlg !== normalizeOwnerAlg(p.ownerAlg)) {
     note(say("key-changed", seal.owner_name), true);
     p.state = "done"; await saveQrInvites(); renderBoards(); return;
   }
   const pin = await dbGet("pins", pinKey(p.ownerID));
-  if (pin && pin.key !== seal.owner_key) {
+  if (pin && (pin.key !== seal.owner_key || normalizeOwnerAlg(pin.ownerAlg) !== sealAlg)) {
     note(say("key-changed", pin.ownerName || seal.owner_name), true);
     p.state = "done"; await saveQrInvites(); renderBoards(); return;
   }
@@ -2498,9 +2967,11 @@ class Channel {
   }
   async frame(data) {
     if (this.over) return;
-    let text = null;
+    let text = null, frameBytes = 0;
     if (!this.isV4 || !this.v4) {
-      if (typeof data !== "string" || enc.encode(data).length > MAX_FRAME) return this.end("bad-frame", true);
+      if (typeof data !== "string") return this.end("bad-frame", true);
+      frameBytes = enc.encode(data).length;
+      if (frameBytes > MAX_SIGNED_FRAME) return this.end("bad-frame", true);
       text = data;
     } else if (!this.bound && typeof data === "string" && enc.encode(data).length <= MAX_FRAME) {
       // Pre-bind cleartext error frame from owner if owner's ResolveHello failed before switching to binary.
@@ -2510,6 +2981,7 @@ class Channel {
         this.v4.poison();
         return this.end("bad-frame", true);
       }
+      frameBytes = enc.encode(data).length;
       text = data;
     } else {
       // Post-hello in v4: EVERY frame MUST be binary AES-256-GCM.
@@ -2521,7 +2993,7 @@ class Channel {
         this.v4.poison();
         return this.end("bad-frame", true);
       }
-      if (wire.length > MAX_FRAME + V4_FRAME_OVERHEAD + 1024) {
+      if (wire.length > MAX_SIGNED_FRAME + V4_FRAME_OVERHEAD + 1024) {
         this.v4.poison();
         return this.end("bad-frame", true);
       }
@@ -2531,11 +3003,17 @@ class Channel {
         if (this.v4) this.v4.poison();
         return this.end("crypto-error");
       }
+      frameBytes = pt.length;
       try { text = dec.decode(pt); } catch { this.v4.poison(); return this.end("bad-frame"); }
     }
     let f = null;
     try { f = JSON.parse(text); } catch {}
     if (!f || typeof f !== "object" || Array.isArray(f) || !KNOWN.has(f.t)) return this.end("bad-frame", true);
+    const frameCap = (f.t === "bind" || f.t === "add-device") ? MAX_SIGNED_FRAME : MAX_FRAME;
+    if (frameBytes > frameCap) {
+      if (this.v4) this.v4.poison();
+      return this.end("bad-frame", true);
+    }
     const { ownerID, projectID } = this.board;
     if (f.t === "hello") {
       if (this.ownerNonce) return this.end("bad-frame", true);
@@ -2595,7 +3073,9 @@ class Channel {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
       const pin = await dbGet("pins", pinKey(ownerID));
       this.board.seen = f.key;
-      if (!pin || f.key !== pin.key || await accountID("ed25519", f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce)))
+      const bindAlg = normalizeOwnerAlg(f.alg);
+      const pinAlg = normalizeOwnerAlg(pin && pin.ownerAlg);
+      if (!pin || f.key !== pin.key || bindAlg !== pinAlg || await accountID(bindAlg, f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce), bindAlg))
         return this.end("key-changed", true);
       this.bound = true;
       if (this.isV4 && (!pin.pqMode || (pin.minV || 0) < 4)) {
@@ -4070,13 +4550,15 @@ addEventListener("focus", () => onWake("focus"));
 addEventListener("online", () => onWake("online"));
 
 async function pinOwner(seal, pq = null) {
+  const sealAlg = normalizeOwnerAlg(seal.owner_alg);
   const old = await dbGet("pins", pinKey(seal.owner_id));
   if (!old) {
     const rec = { ownerID: seal.owner_id, ownerName: seal.owner_name, key: seal.owner_key, matched: true, at: new Date().toISOString() };
+    if (sealAlg !== "ed25519") rec.ownerAlg = sealAlg;
     if (pq && pq.pqMode) Object.assign(rec, { pqMode: pq.pqMode, pqSuite: pq.pqSuite || V4_PQ_SUITE_PSK_V1, minV: pq.minV || 4, authTier: pq.authTier || "" });
     return dbPut("pins", pinKey(seal.owner_id), rec);
   }
-  if (old.key !== seal.owner_key) { note(`The rendezvous handed out a different key for ${old.ownerName} than the one this device pinned. The pinned key stays; if ${old.ownerName} really changed it, see About.`, true); return old; }
+  if (old.key !== seal.owner_key || normalizeOwnerAlg(old.ownerAlg) !== sealAlg) { note(`The rendezvous handed out a different key for ${old.ownerName} than the one this device pinned. The pinned key stays; if ${old.ownerName} really changed it, see About.`, true); return old; }
   let dirty = false;
   if (!old.matched || old.ownerName !== seal.owner_name) { old.matched = true; old.ownerName = seal.owner_name; dirty = true; }
   if (pq && pq.pqMode && (old.pqMode !== pq.pqMode || old.pqSuite !== (pq.pqSuite || V4_PQ_SUITE_PSK_V1) || (old.minV || 0) < (pq.minV || 4) || (pq.authTier && old.authTier !== pq.authTier))) {
