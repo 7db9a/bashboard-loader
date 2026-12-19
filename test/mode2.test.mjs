@@ -146,8 +146,8 @@ function buildMockAbiWasm({ abiVersion = 3, withImport = false } = {}) {
   ];
   const storeByte = (addr, val) => [...i32Const(addr), ...i32Const(val), 0x3a, 0x00, 0x00];
 
-  // Store 14-byte ASCII SAS "1234-5678-9012" at OUT_PTR + 128..141 for 2A!
-  const sasAscii = Array.from("1234-5678-9012").flatMap((ch, idx) => storeByte(OUT_PTR + 128 + idx, ch.charCodeAt(0)));
+  // Store 12-byte ASCII SAS "123456789012" at OUT_PTR + 128..139 for 2A (Gandalf ABI v3: 140 B total)!
+  const sasAscii = Array.from("123456789012").flatMap((ch, idx) => storeByte(OUT_PTR + 128 + idx, ch.charCodeAt(0)));
   // Store 32-byte session_id marker (0x77) at OUT_PTR + 32 (for 2A) and OUT_PTR + 0 (for finalize_2a).
   const sidMarker32 = storeByte(OUT_PTR + 32, 0x77);
   const sidMarker0 = storeByte(OUT_PTR, 0x77);
@@ -173,14 +173,14 @@ function buildMockAbiWasm({ abiVersion = 3, withImport = false } = {}) {
     // fhqc2_commit_nonce(in_len)
     funcBody([], [...storeByte(OUT_PTR, 0xa5), ...i32Const(32)]),
     // fhqc2_initiator_decap_and_derive(suite, auth_mode, in_len):
-    // if auth_mode == 1 -> write 2A SAS & return 142; else write 2C ck0 marker & return 160
+    // if auth_mode == 1 -> write 2A 12-digit SAS & return 140; else write 2C ck0 marker & return 160
     funcBody([], [
       0x20, 0x01, ...i32Const(1), 0x46, // local.get 1 == 1
       0x04, 0x7f,                       // if (result i32)
       ...storeByte(OUT_PTR, 0x2a),      // tag_I[0]
       ...sidMarker32,                   // session_id[0]
-      ...sasAscii,                      // sas_12 = "1234-5678-9012"
-      ...i32Const(142),
+      ...sasAscii,                      // sas_12 = "123456789012" (12 B)
+      ...i32Const(140),
       0x05,                             // else (2C)
       ...storeByte(OUT_PTR, 0x2c),      // tag_I[0]
       ...sidMarker32,
@@ -325,10 +325,14 @@ test("ABI v3 Profile 2A hold-before-use SAS gate, Profile 2C, timeout, and uncon
     });
     const m1 = sess.startMsg1();
     assert.equal(m1.msg1.length, L.MODE2_MSG1_LEN);
+    // Verify canonical UNIFIED-FSR-V4 §4.5.1 Msg1 wire layout: ver(0x01) || suite_id || auth_mode || init_token(32) || ek1 || ek2.
+    assert.deepEqual(Array.from(m1.msg1.slice(0, 3)), [0x01, 0x03, 0x01]);
+    assert.equal(m1.msg1[3], 0xa5, "commit_I init_token must start at offset 3");
+    assert.equal(m1.msg1[35], 0x11, "ek1 must start at offset 35");
     assert.ok(m1.chunks.every(c => c.length <= L.MODE2_CHUNK_BYTES));
     const m2Out = sess.handleMsg2(makeFakeMsg2());
     assert.equal(m2Out.msg3.length, 64);
-    assert.equal(m2Out.sas12, "1234-5678-9012");
+    assert.equal(m2Out.sas12, "123456789012");
     assert.equal(m2Out.banner.heading, "Pairing as: work-laptop");
     assert.equal(m2Out.banner.perSession, true);
     assert.equal(dv.getInt32(mock.WIPE_CNT, true), 0, "kem_wipe MUST NOT run before confirmSAS");
@@ -351,7 +355,7 @@ test("ABI v3 Profile 2A hold-before-use SAS gate, Profile 2C, timeout, and uncon
     });
     sess.startMsg1();
     const m2Out = sess.handleMsg2(makeFakeMsg2());
-    assert.throws(() => sess.confirmSAS("0000-0000-0000", m2Out.sessionID), /mode2 SAS confirmation mismatch/);
+    assert.throws(() => sess.confirmSAS("000000000000", m2Out.sessionID), /mode2 SAS confirmation mismatch/);
     assert.equal(dv.getInt32(mock.FIN_CNT, true), 0);
     assert.equal(dv.getInt32(mock.WIPE_CNT, true), 1);
   }
@@ -379,7 +383,11 @@ test("ABI v3 Profile 2A hold-before-use SAS gate, Profile 2C, timeout, and uncon
     const sess = new L.Mode2InitiatorSession(inst, {
       suiteName: "fhqc5-aes-v1", authMode: "sauth", channelID: cid, authCtxOrSAuth: sAuth,
     });
-    sess.startMsg1();
+    const fixedNonceI = Uint8Array.from({ length: 32 }, (_, i) => 0x80 + i);
+    const m1C = sess.startMsg1(null, fixedNonceI);
+    assert.deepEqual(Array.from(m1C.msg1.slice(0, 3)), [0x01, 0x03, 0x03]);
+    assert.deepEqual(Array.from(m1C.msg1.slice(3, 35)), Array.from(fixedNonceI));
+    assert.equal(m1C.msg1[35], 0x11);
     const out2C = sess.handleMsg2(makeFakeMsg2());
     assert.equal(out2C.msg3.length, 32);
     assert.equal(out2C.ck0[0], 0x9e);

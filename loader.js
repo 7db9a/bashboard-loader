@@ -1080,7 +1080,7 @@ const MODE2_AUTH_IDS = Object.freeze({ [V4_AUTH_MODE_SAS]: 0x01, [V4_AUTH_MODE_S
 const MODE2_FRODO1344_EK = 21520, MODE2_HQC5_EK = 7237, MODE2_FRODO1344_CT = 21696, MODE2_HQC5_CT = 14421;
 const MODE2_TOTAL_EK = MODE2_FRODO1344_EK + MODE2_HQC5_EK;   // 28,757 B
 const MODE2_TOTAL_CT = MODE2_FRODO1344_CT + MODE2_HQC5_CT;   // 36,117 B
-const MODE2_MSG1_LEN = 2 + 32 + 1 + MODE2_TOTAL_EK;          // 28,792 B
+const MODE2_MSG1_LEN = 3 + 32 + MODE2_TOTAL_EK;              // 28,792 B (ver=0x01 || suite_id || auth_mode || init_token || ek1 || ek2)
 const MODE2_MSG2_BASE_LEN = 32 + MODE2_TOTAL_CT + 32;        // 36,181 B
 const MODE2_TAG_SAUTH_INVITE = 0x15;
 const MODE2_SAUTH_INVITE_BYTES = 1 + 16 + 16 + 16 + 32;      // 81 B
@@ -1287,7 +1287,7 @@ function mode2EncodeMsg1(suiteID, authID, initToken, ek1, ek2) {
   if (!(initToken instanceof Uint8Array) || initToken.length !== 32) throw new Error("mode2 invalid init_token");
   if (!(ek1 instanceof Uint8Array) || ek1.length !== MODE2_FRODO1344_EK) throw new Error("mode2 invalid ek1 length");
   if (!(ek2 instanceof Uint8Array) || ek2.length !== MODE2_HQC5_EK) throw new Error("mode2 invalid ek2 length");
-  return concat(Uint8Array.of(0x04, suiteID), initToken, Uint8Array.of(authID), ek1, ek2);
+  return concat(Uint8Array.of(0x01, suiteID, authID), initToken, ek1, ek2);
 }
 function mode2DecodeMsg2(suiteID, raw) {
   if (suiteID !== 0x03 && suiteID !== 0x04) throw new Error("mode2 unsupported suite id");
@@ -1463,13 +1463,14 @@ class Mode2InitiatorSession {
         const out = this._readOut(outLen);
         if (typeof this.ex.out_buf_clear === "function") this.ex.out_buf_clear();
         if (this.authID === 0x01) {
-          // Profile 2A: tag_I(32) || session_id(32) || th_full(64) || sas_12(14) = 142 B.
+          // Profile 2A: tag_I(32) || session_id(32) || th_full(64) || sas_12(12) = 140 B
+          // (Gandalf pq-kem.wasm ABI v3 emits 12 ASCII digits without hyphens).
           // PRK stays strictly inside WASM until confirmSAS() calls fhqc2_finalize_2a()!
-          if (out.length !== 142) throw new Error(`mode2 unexpected 2A output len ${out.length}`);
+          if (out.length !== 140) throw new Error(`mode2 unexpected 2A output len ${out.length}`);
           const tagI = out.slice(0, 32);
           const sessionID = out.slice(32, 64);
           const thFull = out.slice(64, 128);
-          const sas12 = dec.decode(out.slice(128, 142));
+          const sas12 = dec.decode(out.slice(128, 140));
           const msg3 = mode2EncodeMsg3Profile2A(this.nonceI, tagI);
           zeroBytes(this.nonceI); this.nonceI = null;
           this.pendingSAS = { sas12, sessionID, thFull };
