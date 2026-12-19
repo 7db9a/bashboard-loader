@@ -11,7 +11,7 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.1.2. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.1.3. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
@@ -173,15 +173,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `d669d59380f119fb81bb061bfa3ed40b223a9e7abf95438bbdf6c2affa55b7d8` |
-| `loader.js` | `9756ee9045a69e70b96131af996716ddea9764c71dd697bb7eabee8c6c0172ae` |
+| `index.html` | `6d39a42b09a0c24e209d6adb3cfb36b9ce69e507cc40f1f9784227519dd66c8d` |
+| `loader.js` | `0088eed279861f0f0466b2357cfaceba5998b81dfcb62fabbbc6e157e57d1f96` |
 | `loader.css` | `95efd4b439d4c892d9853a988d1a668657f973fd784c4f0c5f90a9b6e23688bb` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `ab3fef264e98094ce5d5b48c5181d4196626c327b3d42ac015f8337d0f0eb20d` |
+| `sw.js` | `f95f93e2a4d643d02b763c0acb2aa778121b8d6fb84cd29e7e9e21425d38396e` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `f872ad637674a52ba8771f6dec9ce720b19b97a4a219a5078bd181d0db2a48be` |
+| `test/test.js` | `79bb9b506448f8f93f372df0932b9286c486f86c011302a2ee66b69e4633d9fb` |
 <!-- /hashes -->
 
 ## The board's frame

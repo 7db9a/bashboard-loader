@@ -839,6 +839,190 @@
           ws = savedWs; wsReady = savedWsReady; lineConnected = savedLine; lastWsPongAt = savedPongAt; session = savedSession;
         }
       }
+
+      // 12) Loader 3.1.3: upgradeToAll forgets ALL sibling per-board entries for the same ownerID,
+      //     preserves other owners + PSK, switches active view cleanly without flicker, and is idempotent.
+      {
+        const ownerA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ownerB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const pid1 = "10000000000000000000000000000001", pid2 = "10000000000000000000000000000002";
+        const pid3 = "10000000000000000000000000000003", pidAll = "100000000000000000000000000000aa";
+        const pidB = "20000000000000000000000000000001";
+        const k1 = ownerA + "/" + pid1, k2 = ownerA + "/" + pid2, k3 = ownerA + "/" + pid3;
+        const kAll = ownerA + "/" + pidAll, kB = ownerB + "/" + pidB;
+
+        // Pure helper checks.
+        const acc = {
+          [k1]: { ownerID: ownerA, projectID: pid1, owner: "AliceHost", project: "alpha", all: false },
+          [k2]: { ownerID: ownerA, projectID: pid2, owner: "AliceHost", project: "beta", all: false },
+          [k3]: { ownerID: ownerA, projectID: pid3, owner: "AliceHost", project: "gamma", all: false },
+          [kAll]: { ownerID: ownerA, projectID: pidAll, owner: "AliceHost", project: "All boards", all: true },
+          [kB]: { ownerID: ownerB, projectID: pidB, owner: "BobHost", project: "delta", all: false },
+        };
+        const bm = new Map([
+          [k1, { key: k1, ownerID: ownerA, all: false }],
+          [k2, { key: k2, ownerID: ownerA, all: false }],
+          [kAll, { key: kAll, ownerID: ownerA, all: true }],
+          [kB, { key: kB, ownerID: ownerB, all: false }],
+        ]);
+        const r1 = pruneOwnerSiblingBoards(acc, bm, ownerA, kAll);
+        const r2 = pruneOwnerSiblingBoards(acc, new Map([[kAll, bm.get(kAll)], [kB, bm.get(kB)]]), ownerA, kAll);
+        eq("3.1.3 pruneOwnerSiblingBoards removes all same-owner siblings, keeps All + other owner, and is idempotent",
+          r1.removedAcceptedKeys.length === 3 && !acc[k1] && !acc[k2] && !acc[k3]
+          && !!acc[kAll] && !!acc[kB]
+          && r1.siblingBoards.length === 2 && r1.siblingBoards.every(b => b.ownerID === ownerA && !b.all)
+          && r2.removedAcceptedKeys.length === 0 && r2.siblingBoards.length === 0, true);
+
+        // Full Board.prototype.upgradeToAll() check with real IDB + DOM + PSK preservation.
+        const savedAccepted = accepted, savedCurrent = current, savedDir = directory, savedSession = session, savedFetch = window.fetch;
+        const savedBoards = [...boards.entries()];
+        const origAccIDB = await dbGet("kv", "acceptedBoards").catch(() => null);
+        const origOpenIDB = await dbGet("kv", "open").catch(() => null);
+        const origDirIDB = await dbGet("kv", "directory").catch(() => null);
+        const origQAdd = queue.add.bind(queue);
+        const sandboxEl = h("div", { hidden: true }, h("div", { id: "boards" }), h("span", { id: "title" }), h("div", { id: "empty" }));
+        document.body.append(sandboxEl);
+        try {
+          boards.clear();
+          session = null;
+          queue.add = () => {};
+          window.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true }) });
+          await pskDelete(ownerA);
+          await pskInstallOrReseed(ownerA, guestID, fill(32, 0x22), "qr");
+          accepted = {
+            [k1]: { ownerID: ownerA, projectID: pid1, owner: "AliceHost", project: "alpha", via: "code", all: false },
+            [k2]: { ownerID: ownerA, projectID: pid2, owner: "AliceHost", project: "beta", via: "code", all: false },
+            [k3]: { ownerID: ownerA, projectID: pid3, owner: "AliceHost", project: "gamma", via: "code", all: false },
+            [kB]: { ownerID: ownerB, projectID: pidB, owner: "BobHost", project: "delta", via: "code", all: false },
+          };
+          const b1 = new Board({ owner_id: ownerA, project_id: pid1, shared: true, twice: false, seal: { owner_id: ownerA, project_id: pid1, owner_name: "AliceHost", project_name: "alpha", via: "code" } });
+          const b2 = new Board({ owner_id: ownerA, project_id: pid2, shared: true, twice: false, seal: { owner_id: ownerA, project_id: pid2, owner_name: "AliceHost", project_name: "beta", via: "code" } });
+          const bB = new Board({ owner_id: ownerB, project_id: pidB, shared: true, twice: false, seal: { owner_id: ownerB, project_id: pidB, owner_name: "BobHost", project_name: "delta", via: "code" } });
+          current = b2; // active view is a sibling (not b1!)
+          const upPromise = b1.upgradeToAll(pidAll, "AliceHost");
+          // Simulate host's immediate error/upgraded frame arriving while rv() is in flight: must not prematurely clear current.
+          b1.gone("upgraded", false, null);
+          const noPrematureClose = !b1.closed && current === b2;
+          await upPromise;
+          const savedAcc = await dbGet("kv", "acceptedBoards");
+          const pskStillPresent = !!(await pskGet(ownerA));
+          const allBoard = boards.get(kAll);
+          const dirHasNoStaleA = !directory.boards.some(x => x.owner_id === ownerA && x.access_tier !== "all_lease");
+          const dirKeepsB = directory.boards.some(x => x.owner_id === ownerB && x.project_id === pidB);
+          // Re-running upgradeToAll (idempotency) preserves the same All-boards instance.
+          await b2.upgradeToAll(pidAll, "AliceHost");
+          const idempotentSame = boards.get(kAll) === allBoard && boards.size === 2;
+          eq("3.1.3 upgradeToAll forgets all ownerA siblings in memory/IDB/directory, switches active cleanly, keeps ownerB + PSK",
+            noPrematureClose && !!allBoard && allBoard.all === true && current === allBoard
+            && b1.closed && b2.closed && !bB.closed
+            && boards.size === 2 && boards.has(kAll) && boards.has(kB)
+            && !savedAcc[k1] && !savedAcc[k2] && !savedAcc[k3] && !!savedAcc[kAll] && !!savedAcc[kB]
+            && pskStillPresent && dirHasNoStaleA && dirKeepsB && idempotentSame, true);
+        } finally {
+          queue.add = origQAdd;
+          window.fetch = savedFetch;
+          for (const b of [...boards.values()]) { try { b.close(); } catch {} }
+          boards.clear();
+          for (const [k, v] of savedBoards) boards.set(k, v);
+          accepted = savedAccepted;
+          current = savedCurrent;
+          directory = savedDir;
+          session = savedSession;
+          sandboxEl.remove();
+          await pskDelete(ownerA).catch(() => {});
+          if (origAccIDB !== undefined && origAccIDB !== null) await dbPut("kv", "acceptedBoards", origAccIDB); else await dbDel("kv", "acceptedBoards");
+          if (origOpenIDB !== undefined && origOpenIDB !== null) await dbPut("kv", "open", origOpenIDB); else await dbDel("kv", "open");
+          if (origDirIDB !== undefined && origDirIDB !== null) await dbPut("kv", "directory", origDirIDB); else await dbDel("kv", "directory");
+        }
+      }
+
+      // 13) Loader 3.1.3: LOADER_ONE rename auto-sync from GET /api/projects (strict matching + rejection cases + frame reboot).
+      {
+        const pid = "30000000000000000000000000000001";
+        const otherPid = "30000000000000000000000000000002";
+        const ownerR = "cccccccccccccccccccccccccccccccc";
+        const keyR = ownerR + "/" + pid;
+        eq("3.1.3 detectRenamedProject matches valid single-project rename under same project_id",
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "new-slug_2", project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          "new-slug_2");
+        const rejected = [
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "new-slug", project_id: pid }] }), { all: true, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "new-slug", project_id: pid }, { name: "two", project_id: otherPid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "new-slug" }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "new-slug", project_id: otherPid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "old-slug", project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "../evil", project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "bad/slug", project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "bad slug", project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject(JSON.stringify({ projects: [{ name: "a".repeat(65), project_id: pid }] }), { all: false, project: "old-slug", projectID: pid }),
+          detectRenamedProject("{not-json", { all: false, project: "old-slug", projectID: pid }),
+        ];
+        eq("3.1.3 detectRenamedProject rejects all=true, len!=1, missing/wrong project_id, same slug, bad slug, non-JSON",
+          rejected.every(v => v === null), true);
+
+        // Directory label & remote_project sync on rename (and preserves board_lease tier).
+        const prevDir = syncDirectoryFromState(null, {
+          accepted: { [keyR]: { ownerID: ownerR, projectID: pid, owner: "Carol", project: "old-slug", accessTier: "board_lease" } },
+          pins: [], boardsMap: new Map(), discovered: new Map(), rendezvousUrl: DASH,
+        });
+        const nextDir = syncDirectoryFromState(prevDir, {
+          accepted: { [keyR]: { ownerID: ownerR, projectID: pid, owner: "Carol", project: "new-slug", accessTier: "guest" } },
+          pins: [], boardsMap: new Map(), discovered: new Map(), rendezvousUrl: DASH,
+        });
+        eq("3.1.3 syncDirectoryFromState updates remote_project + label on rename, drops stale slug, preserves board_lease tier",
+          nextDir.boards.length === 1 && nextDir.boards[0].remote_project === "new-slug"
+          && nextDir.boards[0].label === "new-slug" && nextDir.boards[0].access_tier === "board_lease", true);
+
+        // Full Board.prototype.fromPage() interception test: syncs project + IDB + allowed + reboots frame without posting stale reply.
+        const savedAccepted = accepted, savedCurrent = current, savedDir = directory, savedSession = session;
+        const origAccIDB = await dbGet("kv", "acceptedBoards").catch(() => null);
+        const origDirIDB = await dbGet("kv", "directory").catch(() => null);
+        const titleEl = h("span", { id: "title" }, "old-slug · Carol");
+        document.body.append(titleEl);
+        try {
+          session = null;
+          accepted = { [keyR]: { ownerID: ownerR, projectID: pid, owner: "Carol", project: "old-slug", via: "code", all: false } };
+          let frameBoots = 0;
+          const posted1 = [], posted2 = [];
+          const port1 = { postMessage(m) { posted1.push(m); } };
+          const port2 = { postMessage(m) { posted2.push(m); } };
+          const fakeBoard = {
+            key: keyR, ownerID: ownerR, projectID: pid, owner: "Carol", project: "old-slug", pageProject: "old-slug",
+            all: false, closed: false, html: "<html>ok</html>", port: port1,
+            ch: {
+              over: false, state: "ready",
+              request: async () => ({ status: 200, type: "application/json", body: JSON.stringify({ projects: [{ name: "new-slug", project_id: pid }] }) }),
+            },
+            frame() { frameBoots++; this.port = port2; },
+            notifyPlane() {},
+            applyRenamedProjectFromProjectsBody: Board.prototype.applyRenamedProjectFromProjectsBody,
+          };
+          current = fakeBoard;
+          Board.prototype.fromPage.call(fakeBoard, { v: 1, t: "req", id: 1, method: "GET", path: "/api/projects" }, port1);
+          await new Promise(r => setTimeout(r, 30));
+          const syncedAcc = await dbGet("kv", "acceptedBoards");
+          const allowNew = allowed(fakeBoard.project, "GET", "/api/p/new-slug/state");
+          const blockOld = !allowed(fakeBoard.project, "GET", "/api/p/old-slug/state");
+          const allowTermNew = allowedTermWS(false, fakeBoard.project, "/api/p/new-slug/terminal/s1/ws?ticket=0123456789abcdef");
+          const blockTermOld = !allowedTermWS(false, fakeBoard.project, "/api/p/old-slug/terminal/s1/ws?ticket=0123456789abcdef");
+          // Second request from rebooted iframe (port2): matches new-slug, posts reply normally, does NOT reboot again!
+          Board.prototype.fromPage.call(fakeBoard, { v: 1, t: "req", id: 2, method: "GET", path: "/api/projects" }, port2);
+          await new Promise(r => setTimeout(r, 30));
+          eq("3.1.3 LOADER_ONE fromPage rename auto-syncs project/IDB/title/allowed, reboots frame once, and delivers reply on match",
+            fakeBoard.project === "new-slug" && fakeBoard.pageProject === "new-slug"
+            && syncedAcc[keyR].project === "new-slug" && titleEl.textContent === "new-slug · Carol"
+            && allowNew && blockOld && allowTermNew && blockTermOld
+            && frameBoots === 1 && posted1.length === 0 && posted2.length === 1 && posted2[0].t === "res" && posted2[0].status === 200, true);
+        } finally {
+          titleEl.remove();
+          accepted = savedAccepted;
+          current = savedCurrent;
+          directory = savedDir;
+          session = savedSession;
+          if (origAccIDB !== undefined && origAccIDB !== null) await dbPut("kv", "acceptedBoards", origAccIDB); else await dbDel("kv", "acceptedBoards");
+          if (origDirIDB !== undefined && origDirIDB !== null) await dbPut("kv", "directory", origDirIDB); else await dbDel("kv", "directory");
+        }
+      }
     }
 
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).

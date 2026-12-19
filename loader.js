@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.1.2";
+const VERSION = "3.1.3";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -1145,7 +1145,7 @@ function syncDirectoryFromState(prevDir, { accepted: accMap, pins, boardsMap, di
       }
     } else {
       const bk = src.ownerID + "/" + src.projectID + "/" + src.project;
-      const oldB = prevBoards.get(bk);
+      const oldB = prevBoards.get(bk) || prev.boards.find(pb => pb.owner_id === src.ownerID && pb.project_id === src.projectID && pb.access_tier !== "all_lease");
       const tier = src.accessTier === "board_lease" || (oldB && oldB.access_tier === "board_lease") ? "board_lease" : "guest";
       brdMap.set(bk, {
         owner_id: src.ownerID,
@@ -2817,6 +2817,45 @@ function broadcastTabWake() {
   try { tabBC.postMessage({ t: "wake", tab: TAB_ID, ts: Date.now() }); } catch {}
 }
 
+// Forget all sibling per-board entries for ownerID when upgrading to All boards,
+// preserving entries for other owners and the target All-boards entry itself.
+function pruneOwnerSiblingBoards(accMap, boardsMap, ownerID, allKey) {
+  const removedAcceptedKeys = [];
+  if (accMap && typeof accMap === "object") {
+    for (const [k, entry] of Object.entries(accMap)) {
+      if (k === allKey) continue;
+      const entryOwner = (entry && entry.ownerID) || (typeof k === "string" && k.includes("/") ? k.split("/")[0] : "");
+      const isAll = !!(entry && (entry.all || entry.project === "All boards"));
+      if (entryOwner === ownerID && !isAll) {
+        delete accMap[k];
+        removedAcceptedKeys.push(k);
+      }
+    }
+  }
+  const siblingBoards = [];
+  if (boardsMap && typeof boardsMap.values === "function") {
+    for (const sb of [...boardsMap.values()]) {
+      if (!sb || sb.key === allKey || sb.all) continue;
+      if (sb.ownerID === ownerID) siblingBoards.push(sb);
+    }
+  }
+  return { removedAcceptedKeys, siblingBoards };
+}
+
+// Detect a LOADER_ONE board rename from a 200 GET /api/projects JSON response.
+// Matches strictly on single-project payload, matching project_id, and valid slug.
+function detectRenamedProject(body, { all, project, projectID }) {
+  if (all || typeof body !== "string" || typeof projectID !== "string" || !projectID) return null;
+  let j;
+  try { j = JSON.parse(body); } catch { return null; }
+  if (!j || !Array.isArray(j.projects) || j.projects.length !== 1) return null;
+  const p = j.projects[0];
+  if (!p || typeof p.project_id !== "string" || p.project_id !== projectID) return null;
+  if (typeof p.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(p.name)) return null;
+  if (p.name === project) return null;
+  return p.name;
+}
+
 class Board {
   constructor(invite) {
     Object.assign(this, { ownerID: invite.owner_id, projectID: invite.project_id, owner: invite.seal.owner_name,
@@ -2966,7 +3005,11 @@ class Board {
     this.box.replaceChildren(); this.update();
   }
   async load(wait = 30000) {
-    if (this.html) { this.status.className = "status"; this.status.textContent = ""; notifyPlane(); return renderBoards(); }
+    if (this.html) {
+      this.status.className = "status"; this.status.textContent = ""; notifyPlane(); renderBoards();
+      if (!this.all) this.syncProjectName();
+      return;
+    }
     this.status.className = "status";
     this.status.textContent = "Loading the board…";
     const ch = this.ch;
@@ -2992,6 +3035,31 @@ class Board {
         await syncDirectory();
       }
     } catch {}
+  }
+  async syncProjectName() {
+    const ch = this.ch;
+    if (this.all || !ch || ch.over || ch.state !== "ready") return false;
+    const r = await ch.request("GET", "/api/projects").catch(() => null);
+    if (!r || ch.over || this.closed || r.status !== 200 || typeof r.body !== "string") return false;
+    return this.applyRenamedProjectFromProjectsBody(r.body);
+  }
+  applyRenamedProjectFromProjectsBody(body) {
+    const newName = detectRenamedProject(body, { all: this.all, project: this.project, projectID: this.projectID });
+    if (!newName) return false;
+    this.project = newName;
+    this.pageProject = newName;
+    if (accepted[this.key]) accepted[this.key].project = newName;
+    dbPut("kv", "acceptedBoards", accepted).catch(() => {});
+    try { saveOpen(); } catch {}
+    if (current === this) {
+      const t = $("#title");
+      if (t) t.textContent = `${this.project} · ${this.owner}`;
+    }
+    syncDirectory().catch(() => {});
+    renderBoards();
+    notifyPlane();
+    if (this.html) this.frame();
+    return true;
   }
   hibernate() {
     this.hibernated = true;
@@ -3066,24 +3134,33 @@ class Board {
     return true;
   }
   async upgradeToAll(projectID, ownerName) {
-    const wasCurrent = current === this;
     const owner = ownerName || this.owner;
     const key = this.ownerID + "/" + projectID;
+    const wasOwnerCurrent = !current || current === this || (!current.all && current.ownerID === this.ownerID);
+    this._upgradingToAll = true;
     await rv("POST", "/v2/invites/accept", { owner_id: this.ownerID, project_id: projectID }).catch(() => {});
     accepted[key] = {
       ownerID: this.ownerID, projectID, owner,
       project: "All boards", via: "upgrade", vouchFrom: "", all: true, accessTier: "all_lease",
     };
-    try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
-    await syncDirectory();
+    const { siblingBoards } = pruneOwnerSiblingBoards(accepted, boards, this.ownerID, key);
+    if (!this.all && this.key !== key && !siblingBoards.includes(this)) siblingBoards.push(this);
     const existing = boards.get(key);
     const b = existing || new Board({
       owner_id: this.ownerID, project_id: projectID, shared: true, twice: false, all: true,
       seal: { owner_id: this.ownerID, project_id: projectID, owner_name: owner, project_name: "All boards", via: "upgrade" },
     });
     if (!existing) b.reconnect(true);
-    if (wasCurrent || !current) show(b);
-    await this.forget();
+    const activeWasSibling = wasOwnerCurrent || !current || current === this || siblingBoards.includes(current);
+    if (activeWasSibling && current !== b) show(b);
+    for (const sb of siblingBoards) {
+      if (!sb.closed) sb.close();
+    }
+    try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
+    try { await saveOpen(); } catch {}
+    await syncDirectory();
+    renderBoards();
+    notifyPlane();
   }
   tell() {
     if (!this.port || !this.band) return;
@@ -3196,7 +3273,9 @@ class Board {
     const reply = r => {
       if (this.port !== port || this.closed) return;
       if (r && r.status === 200 && typeof r.body === "string") {
-        if (!this.all && d.method === "GET" && d.path === "/api/p/" + this.project + "/state") {
+        if (!this.all && d.method === "GET" && d.path === "/api/projects") {
+          if (this.applyRenamedProjectFromProjectsBody(r.body)) return;
+        } else if (!this.all && d.method === "GET" && d.path === "/api/p/" + this.project + "/state") {
           try {
             const st = JSON.parse(r.body);
             const tier = st && st.viewer && st.viewer.leased ? "board_lease" : "guest";
@@ -3275,7 +3354,10 @@ class Board {
       return;
     }
     if (code === "removed" || code === "device-removed") return this.forget(true);
-    if (code === "upgraded") return this.forget(false);
+    if (code === "upgraded") {
+      if (this._upgradingToAll) return;
+      return this.forget(false);
+    }
     if (this.closed) return this.frameDrop();
     if (code === "owner-refused" && Date.now() - lastRefusedInvites > 15000) {
       lastRefusedInvites = Date.now();
@@ -4198,8 +4280,10 @@ async function home() {
     if (!Array.isArray(s) || s.length < 4) continue;
     const [o, p, on, pn, via, vf] = s;
     if (boards.has(o + "/" + p)) continue;
-    const inv = { owner_id: o, project_id: p, shared: true, twice: false, all: !!(accepted[o + "/" + p] && accepted[o + "/" + p].all),
-      seal: { owner_id: o, project_id: p, owner_name: on, project_name: pn, via: via || "code", vouch_from: vf || undefined } };
+    const accEntry = accepted[o + "/" + p];
+    const projName = (accEntry && typeof accEntry.project === "string" && accEntry.project) ? accEntry.project : pn;
+    const inv = { owner_id: o, project_id: p, shared: true, twice: false, all: !!(accEntry && accEntry.all),
+      seal: { owner_id: o, project_id: p, owner_name: on, project_name: projName, via: via || "code", vouch_from: vf || undefined } };
     if (restored === 0 && !hiddenBoot) { openBoard(inv, false); restored++; }
     else {
       const b = new Board(inv);
