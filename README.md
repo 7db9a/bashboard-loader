@@ -11,7 +11,7 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.1.3. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
@@ -60,8 +60,10 @@ rows under small headings, in order:
   **This browser** (its id, its name, the add-device code, "Adding a device", and whether
   this browser has promised to keep the page's storage) and **Owners pinned** (each owner's
   name and key fingerprint, and Forget), each opening in place.
-- **Settings**: **Look** (Light, Dark, Auto; the boards follow it), **About the loader** (the
-  version and the file hashes this browser runs) and **Sign out**, with who is signed in.
+- **Settings**: **Look** (Light, Dark, Auto; the boards follow it), **Cached files**
+  (live cached count & size, default-on toggle, and 1-tap **Clear cache**), **About the
+  loader** (the version and the file hashes this browser runs) and **Sign out**, with who
+  is signed in.
 
 A board page from before 1.2.0's bashboard draws no band of its own for the opener; the
 loader then keeps its own band above it on a phone, and the opener beside it on a laptop.
@@ -173,15 +175,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `6d39a42b09a0c24e209d6adb3cfb36b9ce69e507cc40f1f9784227519dd66c8d` |
-| `loader.js` | `0088eed279861f0f0466b2357cfaceba5998b81dfcb62fabbbc6e157e57d1f96` |
-| `loader.css` | `95efd4b439d4c892d9853a988d1a668657f973fd784c4f0c5f90a9b6e23688bb` |
+| `index.html` | `6c9f4d085ad12e93fa27db7b6cc34aff99a15d3c916b951dcff36900eaa94134` |
+| `loader.js` | `6efc35ae9e3d66c29ae2ceb54eff37dabe4bfd583dc64ef4c677714b6365a5cb` |
+| `loader.css` | `6d6e9acf67ac4bd8717c98f89ed19147faa98735e8c1614c211a9de3dd257b90` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `f95f93e2a4d643d02b763c0acb2aa778121b8d6fb84cd29e7e9e21425d38396e` |
+| `sw.js` | `bc6e208074d2ae5ff9cfd3f7ca7f05858f65fbfa33edad5c33248aedbadaef06` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `79bb9b506448f8f93f372df0932b9286c486f86c011302a2ee66b69e4633d9fb` |
+| `test/test.js` | `51d70061c58023b2064850b0a2ba4f126bfea4b91edb11d07000d4d7465a1d8b` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -334,6 +336,33 @@ the bashboard's `link/PROTOCOL.md`; `loader.js` implements it.
   stale or non-active frame requests. Zero-GM users holding only per-board leases and/or
   guest boards get the same direct switching without needing an All-boards lease.
 
+## Bounded on-device artifact cache (3.2.0)
+
+- **What IndexedDB stores:** IndexedDB `"bashboard-loader"` (version 3) adds an
+  `artifactCache` object store alongside `kv`, `pins`, and `psks` (zero migration loss).
+  It transparently caches only `200` OK responses for immutable 24-hex attachment fetches
+  (`GET /api/p/<proj>/chat/<thread>/files/<id>/b64` and `GET /api/all/chat/files/<id>/b64`),
+  keyed strictly by `(ownerID, projectID, thread, attID)` so different owners, boards, and
+  threads can never collide. Mutable endpoints (`progress-report`, `/state`, `/chat`
+  message text, auth/step-up replies, and non-200 errors) are never cached.
+- **Bounds & defaults:** Default-ON (persisted in `kv` as `artifactCacheEnabled`), with a
+  7-day TTL (`7 × 86,400,000 ms`), a 50 MiB total LRU byte cap (evicting least-recently-used
+  entries before inserting), and a 5 MiB per-item cap (`MAX_DOWNLOAD`). Expired entries are
+  swept on startup, on board open, and periodically.
+- **Controls & security invariants:** **Settings → Cached files** shows the live cached
+  count and size (`Cached files: N (X MB)`), an on/off toggle, and a 1-tap **Clear cache**
+  button. Toggling caching off immediately wipes `artifactCache` and stops further caching.
+  Cached images, Markdown, PDFs, SVGs, and HTML still pass through the exact same
+  sandboxed preview paths (`openHtmlArtifact`, `openPdfArtifact`, `<img>`, sanitized
+  Markdown) and are only served while the board's channel is authenticated and ready.
+- **Automatic privacy & revocation purge:** Cached entries are purged immediately when
+  you close, leave, or forget a board (or an All-boards entry, which clears all cached
+  entries for that owner), when the host refuses or revokes your guest/device (`removed`,
+  `device-removed`, `owner-refused`, `not-allowed`, or key/security alarms), when an owner
+  lease ends or is revoked (`lease_ended` or `403` on `_all`), when a chat thread is
+  cleared or `/state`/`/chat` shows an attachment is no longer present, when you forget a
+  pinned owner key, or when you sign out.
+
 ## Keys, codes and pins
 
 - **Your key is your account.** This browser makes a non-extractable key (Ed25519, or
@@ -392,8 +421,10 @@ username. The wire messages are in the bashboard's `link/PROTOCOL.md` v3.
 The service worker caches the loader's own files (`index.html`, `loader.js`,
 `loader.css`, `frame.html`, the manifest and the icon) when it installs, and serves them
 on every visit; it leaves every other request alone, so nothing from the rendezvous or a
-board is ever cached. A board itself needs its owner's machine online. A new release
-changes `VERSION` in `sw.js`; the browser then installs the new files all at once.
+board page is cached by the service worker (optional bounded caching of already-fetched
+immutable chat attachments lives in IndexedDB's `artifactCache` above). A board itself
+needs its owner's machine online. A new release changes `VERSION` in `sw.js`; the browser
+then installs the new files all at once.
 
 ## Auditing it
 

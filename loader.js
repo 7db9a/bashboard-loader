@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.1.3";
+const VERSION = "3.2.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
@@ -755,16 +755,21 @@ function qrSvg(text) {
   return svg + "</svg>";
 }
 
-// ---------------------------------------------------------------- storage (IndexedDB v2 + multi-tab PSK store)
+// ---------------------------------------------------------------- storage (IndexedDB v3 + multi-tab PSK & bounded artifact cache)
 let dbp;
 function openDB() {
   dbp ||= new Promise((ok, no) => {
-    const r = indexedDB.open("bashboard-loader", 2);
+    const r = indexedDB.open("bashboard-loader", 3);
     r.onupgradeneeded = () => {
       const db = r.result;
       if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
       if (!db.objectStoreNames.contains("pins")) db.createObjectStore("pins");
       if (!db.objectStoreNames.contains("psks")) db.createObjectStore("psks");
+      if (!db.objectStoreNames.contains("artifactCache")) {
+        const ac = db.createObjectStore("artifactCache", { keyPath: "key" });
+        ac.createIndex("ownerID", "ownerID", { unique: false });
+        ac.createIndex("lastUsedAt", "lastUsedAt", { unique: false });
+      }
     };
     r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
   });
@@ -791,6 +796,327 @@ const dbGet = (s, k) => idb(s, "readonly", o => o.get(k));
 const dbPut = (s, k, v) => idb(s, "readwrite", o => o.put(v, k));
 const dbDel = (s, k) => idb(s, "readwrite", o => o.delete(k));
 const dbAll = s => idb(s, "readonly", o => o.getAll());
+
+// Bounded on-device cache for immutable attachment /b64 responses (7-day TTL, 50 MiB LRU cap,
+// max 5 MiB per item, default-ON, strictly scoped by (ownerID, projectID, thread, attID)).
+const ARTIFACT_CACHE_TTL_MS = 7 * 86400 * 1000;
+const ARTIFACT_CACHE_MAX_BYTES = 50 * 1024 * 1024;
+const ARTIFACT_CACHE_MAX_ITEM_BYTES = MAX_DOWNLOAD;
+const ARTIFACT_CACHE_SWEEP_MS = 10 * 60 * 1000;
+const ARTIFACT_CACHE_PREF_KEY = "artifactCacheEnabled";
+const ATT_ID_HEX_RE = /^[0-9a-f]{24}$/;
+const CACHE_SEG_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const artifactCacheConfig = {
+  ttlMs: ARTIFACT_CACHE_TTL_MS,
+  maxBytes: ARTIFACT_CACHE_MAX_BYTES,
+  maxItemBytes: ARTIFACT_CACHE_MAX_ITEM_BYTES,
+};
+let artifactCacheEnabled = true;
+let artifactCacheEpoch = 0;
+let artifactCacheStatsData = { count: 0, bytes: 0 };
+let artifactCacheBC = null;
+try {
+  if (typeof BroadcastChannel !== "undefined") {
+    artifactCacheBC = new BroadcastChannel("bb-art-cache");
+    artifactCacheBC.onmessage = e => {
+      const m = e && e.data;
+      if (!m || typeof m !== "object") return;
+      if (m.t === "pref") {
+        artifactCacheEnabled = Boolean(m.enabled);
+        artifactCacheEpoch++;
+        refreshArtifactCacheUI().catch(() => {});
+      } else if (m.t === "changed") {
+        artifactCacheEpoch++;
+        refreshArtifactCacheUI().catch(() => {});
+      }
+    };
+  }
+} catch {}
+function artifactCacheNotify(msg) {
+  if (artifactCacheBC) { try { artifactCacheBC.postMessage(msg); } catch {} }
+}
+function parseArtifactCachePath(path) {
+  if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return null;
+  const p = path.slice(1).split("/");
+  if (p.length === 6 && p[0] === "api" && p[1] === "all" && p[2] === "chat" && p[3] === "files" && p[5] === "b64") {
+    if (!ATT_ID_HEX_RE.test(p[4])) return null;
+    return { projectID: "_all", thread: "_all", attID: p[4] };
+  }
+  if (p.length === 8 && p[0] === "api" && p[1] === "p" && p[3] === "chat" && p[5] === "files" && p[7] === "b64") {
+    if (!CACHE_SEG_RE.test(p[2]) || !CACHE_SEG_RE.test(p[4]) || !ATT_ID_HEX_RE.test(p[6])) return null;
+    return { projectID: p[2], thread: p[4], attID: p[6] };
+  }
+  return null;
+}
+function parseChatClearPath(method, path) {
+  if (typeof path !== "string" || /[?#%\\]/.test(path) || path[0] !== "/" || path.includes("//")) return null;
+  const p = path.slice(1).split("/");
+  if (method === "POST") {
+    if (p.length === 4 && p[0] === "api" && p[1] === "all" && p[2] === "chat" && p[3] === "clear")
+      return { projectID: "_all", thread: "_all" };
+    if (p.length === 6 && p[0] === "api" && p[1] === "p" && p[3] === "chat" && p[5] === "clear"
+        && CACHE_SEG_RE.test(p[2]) && CACHE_SEG_RE.test(p[4]))
+      return { projectID: p[2], thread: p[4] };
+  }
+  if (method === "DELETE") {
+    if (p.length === 3 && p[0] === "api" && p[1] === "all" && p[2] === "chat")
+      return { projectID: "_all", thread: "_all" };
+    if (p.length === 5 && p[0] === "api" && p[1] === "p" && p[3] === "chat"
+        && CACHE_SEG_RE.test(p[2]) && CACHE_SEG_RE.test(p[4]))
+      return { projectID: p[2], thread: p[4] };
+  }
+  return null;
+}
+function artifactCacheKey(ownerID, projectID, thread, attID) {
+  return `${ownerID}/${projectID}/${thread}/${attID}`;
+}
+function formatCacheBytes(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v < 1024) return `${Math.round(v)} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+}
+function artifactCachePayloadInfo(attID, res, opts = null) {
+  if (!res || res.status !== 200 || typeof res.body !== "string") return null;
+  const ctype = String(res.type || "").toLowerCase();
+  if (!ctype.startsWith("application/json")) return null;
+  const bodyBytes = enc.encode(res.body).byteLength;
+  if (bodyBytes < 2 || bodyBytes > MAX_BODY) return null;
+  let parsed;
+  try { parsed = JSON.parse(res.body); } catch { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (parsed.id !== attID || typeof parsed.data !== "string") return null;
+  if (typeof parsed.size !== "number" || !Number.isFinite(parsed.size) || parsed.size < 0) return null;
+  const cleanB64 = parsed.data.replace(/=+$/, "");
+  const decodedBytes = Math.floor(cleanB64.length * 3 / 4);
+  const itemBytes = Math.max(parsed.size, decodedBytes);
+  const maxItem = (opts && opts.maxItemBytes != null) ? opts.maxItemBytes : artifactCacheConfig.maxItemBytes;
+  const maxTotal = (opts && opts.maxBytes != null) ? opts.maxBytes : artifactCacheConfig.maxBytes;
+  if (itemBytes > maxItem || bodyBytes > maxTotal) return null;
+  return { itemBytes, bodyBytes };
+}
+async function artifactCacheGet(key, opts = null) {
+  if (!artifactCacheEnabled && !(opts && opts.force)) return null;
+  const now = (opts && opts.now != null) ? opts.now : Date.now();
+  const ttl = (opts && opts.ttlMs != null) ? opts.ttlMs : artifactCacheConfig.ttlMs;
+  let expired = false;
+  const hit = await idbTx("artifactCache", "readwrite", (os, _tx, done) => {
+    const r = os.get(key);
+    r.onsuccess = () => {
+      const rec = r.result;
+      if (!rec) { done(null); return; }
+      if (!Number.isFinite(rec.savedAt) || now - rec.savedAt > ttl) {
+        expired = true;
+        os.delete(key);
+        done(null);
+        return;
+      }
+      rec.lastUsedAt = now;
+      os.put(rec);
+      done({ status: rec.status, type: rec.type, body: rec.body });
+    };
+  }).catch(() => null);
+  if (expired) {
+    artifactCacheNotify({ t: "changed" });
+    refreshArtifactCacheUI().catch(() => {});
+  }
+  return hit;
+}
+async function artifactCachePut(meta, res, opts = null) {
+  if (!artifactCacheEnabled && !(opts && opts.force)) return false;
+  if (!meta || !meta.ownerID || !meta.projectID || !meta.thread || !ATT_ID_HEX_RE.test(meta.attID || "")) return false;
+  if (opts && opts.epoch != null && opts.epoch !== artifactCacheEpoch) return false;
+  const info = artifactCachePayloadInfo(meta.attID, res, opts);
+  if (!info) return false;
+  const now = (opts && opts.now != null) ? opts.now : Date.now();
+  const ttl = (opts && opts.ttlMs != null) ? opts.ttlMs : artifactCacheConfig.ttlMs;
+  const maxBytes = (opts && opts.maxBytes != null) ? opts.maxBytes : artifactCacheConfig.maxBytes;
+  const key = meta.key || artifactCacheKey(meta.ownerID, meta.projectID, meta.thread, meta.attID);
+  const record = {
+    key,
+    ownerID: String(meta.ownerID),
+    projectID: String(meta.projectID),
+    boardProjectID: String(meta.boardProjectID || meta.projectID),
+    thread: String(meta.thread),
+    attID: String(meta.attID),
+    status: 200,
+    type: String(res.type || "application/json"),
+    body: res.body,
+    bytes: info.bodyBytes,
+    savedAt: now,
+    lastUsedAt: now,
+  };
+  const wrote = await idbTx("artifactCache", "readwrite", (os, _tx, done) => {
+    const req = os.getAll();
+    req.onsuccess = () => {
+      if ((!artifactCacheEnabled && !(opts && opts.force)) || (opts && opts.epoch != null && opts.epoch !== artifactCacheEpoch)) {
+        done(false);
+        return;
+      }
+      const all = req.result || [];
+      const live = [];
+      for (const r of all) {
+        if (!r || !r.key || r.key === key) continue;
+        if (!Number.isFinite(r.savedAt) || now - r.savedAt > ttl) {
+          os.delete(r.key);
+          continue;
+        }
+        live.push(r);
+      }
+      live.sort((a, b) => (a.lastUsedAt - b.lastUsedAt) || (a.savedAt - b.savedAt) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      let total = live.reduce((sum, r) => sum + (Number(r.bytes) || 0), 0);
+      while (total + record.bytes > maxBytes && live.length > 0) {
+        const victim = live.shift();
+        os.delete(victim.key);
+        total -= (Number(victim.bytes) || 0);
+      }
+      if (total + record.bytes <= maxBytes) {
+        os.put(record);
+        done(true);
+      } else {
+        done(false);
+      }
+    };
+  }).catch(() => false);
+  if (wrote) {
+    artifactCacheNotify({ t: "changed" });
+    refreshArtifactCacheUI().catch(() => {});
+  }
+  return wrote;
+}
+async function artifactCacheSweep(opts = null) {
+  const now = (opts && opts.now != null) ? opts.now : Date.now();
+  const ttl = (opts && opts.ttlMs != null) ? opts.ttlMs : artifactCacheConfig.ttlMs;
+  const maxBytes = (opts && opts.maxBytes != null) ? opts.maxBytes : artifactCacheConfig.maxBytes;
+  const removed = await idbTx("artifactCache", "readwrite", (os, _tx, done) => {
+    const req = os.getAll();
+    req.onsuccess = () => {
+      const all = req.result || [];
+      const live = [];
+      let del = 0;
+      for (const r of all) {
+        if (!r || !r.key || !Number.isFinite(r.savedAt) || now - r.savedAt > ttl) {
+          if (r && r.key) { os.delete(r.key); del++; }
+          continue;
+        }
+        live.push(r);
+      }
+      live.sort((a, b) => (a.lastUsedAt - b.lastUsedAt) || (a.savedAt - b.savedAt) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      let total = live.reduce((sum, r) => sum + (Number(r.bytes) || 0), 0);
+      while (total > maxBytes && live.length > 0) {
+        const victim = live.shift();
+        os.delete(victim.key);
+        total -= (Number(victim.bytes) || 0);
+        del++;
+      }
+      done(del);
+    };
+  }).catch(() => 0);
+  if (removed > 0) {
+    artifactCacheNotify({ t: "changed" });
+    refreshArtifactCacheUI().catch(() => {});
+  }
+  return removed;
+}
+async function artifactCachePurge(predicate) {
+  artifactCacheEpoch++;
+  const removed = await idbTx("artifactCache", "readwrite", (os, _tx, done) => {
+    const req = os.getAll();
+    req.onsuccess = () => {
+      let del = 0;
+      for (const r of (req.result || [])) {
+        if (r && r.key && predicate(r)) {
+          os.delete(r.key);
+          del++;
+        }
+      }
+      done(del);
+    };
+  }).catch(() => 0);
+  if (removed > 0) {
+    artifactCacheNotify({ t: "changed" });
+    refreshArtifactCacheUI().catch(() => {});
+  }
+  return removed;
+}
+async function artifactCachePurgeAll() {
+  artifactCacheEpoch++;
+  await idb("artifactCache", "readwrite", o => o.clear()).catch(() => {});
+  artifactCacheNotify({ t: "changed" });
+  refreshArtifactCacheUI().catch(() => {});
+}
+const artifactCachePurgeOwner = ownerID => ownerID ? artifactCachePurge(r => r.ownerID === ownerID) : Promise.resolve(0);
+const artifactCachePurgeBoard = (ownerID, boardProjectID, boardSlug = "", isAll = false) => {
+  if (!ownerID) return Promise.resolve(0);
+  if (isAll) return artifactCachePurgeOwner(ownerID);
+  return artifactCachePurge(r => r.ownerID === ownerID && (r.boardProjectID === boardProjectID || (boardSlug && r.projectID === boardSlug)));
+};
+const artifactCachePurgeThread = (ownerID, projectID, thread) => {
+  if (!ownerID || !projectID || !thread) return Promise.resolve(0);
+  return artifactCachePurge(r => r.ownerID === ownerID && r.projectID === projectID && r.thread === thread);
+};
+async function artifactCachePruneMissing(ownerID, projectID, liveIds, thread = null) {
+  if (!ownerID || !projectID || !(liveIds instanceof Set)) return 0;
+  const staleKeys = await idbTx("artifactCache", "readonly", (os, _tx, done) => {
+    const req = os.index("ownerID").getAll(ownerID);
+    req.onsuccess = () => {
+      const keys = [];
+      for (const r of (req.result || [])) {
+        if (!r || !r.key || r.projectID !== projectID) continue;
+        if (thread !== null && r.thread !== thread) continue;
+        if (!liveIds.has(r.attID)) keys.push(r.key);
+      }
+      done(keys);
+    };
+  }).catch(() => []);
+  if (!staleKeys.length) return 0;
+  const staleSet = new Set(staleKeys);
+  return artifactCachePurge(r => staleSet.has(r.key));
+}
+async function artifactCacheStats() {
+  const all = await dbAll("artifactCache").catch(() => []);
+  let count = 0, bytes = 0;
+  for (const r of all) {
+    if (r && r.key) { count++; bytes += Number(r.bytes) || 0; }
+  }
+  artifactCacheStatsData = { count, bytes };
+  return artifactCacheStatsData;
+}
+function renderArtifactCacheUI(stats = artifactCacheStatsData) {
+  const sumVal = $("#cacheSummaryVal");
+  const statusEl = $("#cacheStatus");
+  const toggleEl = $("#cacheEnabled");
+  const sizeStr = formatCacheBytes(stats.bytes);
+  const label = `${stats.count} (${sizeStr})`;
+  if (toggleEl) toggleEl.checked = artifactCacheEnabled;
+  if (sumVal) sumVal.textContent = artifactCacheEnabled ? label : "Off";
+  if (statusEl) statusEl.textContent = artifactCacheEnabled
+    ? `Cached files: ${label}`
+    : `Cached files: Off · ${label}`;
+}
+async function refreshArtifactCacheUI() {
+  const stats = await artifactCacheStats();
+  renderArtifactCacheUI(stats);
+  return stats;
+}
+async function loadArtifactCachePref() {
+  const saved = await dbGet("kv", ARTIFACT_CACHE_PREF_KEY).catch(() => undefined);
+  artifactCacheEnabled = saved !== false;
+  return artifactCacheEnabled;
+}
+async function setArtifactCacheEnabled(enabled) {
+  const next = Boolean(enabled);
+  artifactCacheEnabled = next;
+  artifactCacheEpoch++;
+  try { await dbPut("kv", ARTIFACT_CACHE_PREF_KEY, next); } catch {}
+  if (!next) {
+    await artifactCachePurgeAll();
+    artifactCacheNotify({ t: "pref", enabled: false });
+  } else {
+    artifactCacheNotify({ t: "pref", enabled: true });
+    await refreshArtifactCacheUI();
+  }
+}
 
 // Multi-tab / multi-board safe PSK coordination:
 //   1. navigator.locks.request("bb-psk-" + ownerID, ...) (with in-process async mutex fallback)
@@ -3020,6 +3346,7 @@ class Board {
     if (!r || ch.over) return;
     if (r.status !== 200 || !/^text\/html/.test(r.type || "")) return ch.end("internal");
     this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
+    artifactCacheSweep().catch(() => {});
     if (this.all) this.discoverProjects();
   }
   async discoverProjects() {
@@ -3270,19 +3597,74 @@ class Board {
       return;
     }
     if (!d || d.v !== 1 || d.t !== "req" || !Number.isInteger(d.id)) return;
+    const artMeta = d.method === "GET" ? parseArtifactCachePath(d.path) : null;
+    const clearMeta = parseChatClearPath(d.method, d.path);
+    const stateMatch = d.method === "GET" ? /^\/api\/p\/([A-Za-z0-9_-]{1,64})\/state$/.exec(d.path) : null;
+    const chatMatch = d.method === "GET" ? /^\/api\/p\/([A-Za-z0-9_-]{1,64})\/chat\/([A-Za-z0-9_-]{1,64})$/.exec(d.path) : null;
+    const allChatMatch = d.method === "GET" && d.path === "/api/all/chat";
     const reply = r => {
       if (this.port !== port || this.closed) return;
+      if (r && r.status === 403) {
+        let errJson = null;
+        if (typeof r.body === "string") { try { errJson = JSON.parse(r.body); } catch {} }
+        if ((this.all && typeof d.path === "string" && d.path.startsWith("/api/all/")) || (errJson && errJson.lease_ended)) {
+          if (this.all) artifactCachePurgeOwner(this.ownerID).catch(() => {});
+          else artifactCachePurgeBoard(this.ownerID, this.projectID, this.project, false).catch(() => {});
+        }
+      }
+      if (clearMeta && r && r.status >= 200 && r.status < 300) {
+        artifactCachePurgeThread(this.ownerID, clearMeta.projectID, clearMeta.thread).catch(() => {});
+      }
       if (r && r.status === 200 && typeof r.body === "string") {
         if (!this.all && d.method === "GET" && d.path === "/api/projects") {
           if (this.applyRenamedProjectFromProjectsBody(r.body)) return;
-        } else if (!this.all && d.method === "GET" && d.path === "/api/p/" + this.project + "/state") {
+        } else if (stateMatch) {
           try {
             const st = JSON.parse(r.body);
-            const tier = st && st.viewer && st.viewer.leased ? "board_lease" : "guest";
-            if (this.accessTier !== tier) {
-              this.accessTier = tier;
-              if (accepted[this.key]) { accepted[this.key].accessTier = tier; dbPut("kv", "acceptedBoards", accepted).catch(() => {}); }
-              syncDirectory().catch(() => {});
+            if (!this.all && stateMatch[1] === this.project) {
+              const tier = st && st.viewer && st.viewer.leased ? "board_lease" : "guest";
+              if (this.accessTier !== tier) {
+                this.accessTier = tier;
+                if (accepted[this.key]) { accepted[this.key].accessTier = tier; dbPut("kv", "acceptedBoards", accepted).catch(() => {}); }
+                syncDirectory().catch(() => {});
+              }
+            }
+            if (st && st.viewer && st.viewer.lease_ended) {
+              const leTok = JSON.stringify(st.viewer.lease_ended);
+              if (this._lastLeaseEnded !== leTok) {
+                this._lastLeaseEnded = leTok;
+                artifactCachePurgeBoard(this.ownerID, this.projectID, this.project, this.all).catch(() => {});
+              }
+            }
+            if (st && Array.isArray(st.artifacts)) {
+              const liveIds = new Set(st.artifacts.map(a => a && typeof a.id === "string" ? a.id : "").filter(Boolean));
+              artifactCachePruneMissing(this.ownerID, stateMatch[1], liveIds).catch(() => {});
+            }
+          } catch {}
+        } else if (chatMatch) {
+          try {
+            const j = JSON.parse(r.body);
+            if (j && Array.isArray(j.messages)) {
+              const liveIds = new Set();
+              for (const m of j.messages) {
+                for (const a of (m && Array.isArray(m.attachments) ? m.attachments : [])) {
+                  if (a && typeof a.id === "string") liveIds.add(a.id);
+                }
+              }
+              artifactCachePruneMissing(this.ownerID, chatMatch[1], liveIds, chatMatch[2]).catch(() => {});
+            }
+          } catch {}
+        } else if (allChatMatch) {
+          try {
+            const j = JSON.parse(r.body);
+            if (j && Array.isArray(j.messages)) {
+              const liveIds = new Set();
+              for (const m of j.messages) {
+                for (const a of (m && Array.isArray(m.attachments) ? m.attachments : [])) {
+                  if (a && typeof a.id === "string") liveIds.add(a.id);
+                }
+              }
+              artifactCachePruneMissing(this.ownerID, "_all", liveIds, "_all").catch(() => {});
             }
           } catch {}
         } else if (this.all && d.method === "GET" && (d.path === "/api/projects?counts=1" || d.path === "/api/projects")) {
@@ -3306,6 +3688,32 @@ class Board {
       return reply({ status: 403, type: "application/json", body: '{"error":"not-allowed"}' });
     if (!ch || ch.over || ch.state !== "ready") return port.postMessage({ v: 1, t: "gone", id: d.id, code: (ch && ch.code) || "reconnecting" });
     channelPool.touch(this.key);
+    if (artMeta) {
+      const cacheKey = artifactCacheKey(this.ownerID, artMeta.projectID, artMeta.thread, artMeta.attID);
+      const cacheMeta = {
+        key: cacheKey,
+        ownerID: this.ownerID,
+        projectID: artMeta.projectID,
+        boardProjectID: this.projectID,
+        thread: artMeta.thread,
+        attID: artMeta.attID,
+      };
+      const epoch = artifactCacheEpoch;
+      artifactCacheGet(cacheKey).then(hit => {
+        if (this.port !== port || this.closed) return;
+        if (hit) return reply(hit);
+        ch.request(d.method, d.path, d.body).then(r => {
+          if (this.port !== port || this.closed) return;
+          if (r && r.status === 200) {
+            artifactCachePut(cacheMeta, r, { epoch }).catch(() => {});
+          } else if (r && r.status === 404) {
+            artifactCachePurge(rec => rec.key === cacheKey).catch(() => {});
+          }
+          reply(r);
+        }, e => this.port === port && !this.closed && port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
+      });
+      return;
+    }
     ch.request(d.method, d.path, d.body).then(reply, e => this.port === port && !this.closed && port.postMessage({ v: 1, t: "gone", id: d.id, code: e.code }));
   }
   gone(code, rv, ch = null) {
@@ -3353,10 +3761,18 @@ class Board {
       notifyPlane();
       return;
     }
-    if (code === "removed" || code === "device-removed") return this.forget(true);
+    if (code === "device-removed") {
+      artifactCachePurgeOwner(this.ownerID).catch(() => {});
+      return this.forget(true);
+    }
+    if (code === "removed") return this.forget(true);
     if (code === "upgraded") {
       if (this._upgradingToAll) return;
       return this.forget(false);
+    }
+    if (code === "not-allowed" || code === "not-found" || code === "owner-refused" || code === "unknown-device"
+        || code === "wrong-user" || ALARM_CODES.has(code)) {
+      artifactCachePurgeBoard(this.ownerID, this.projectID, this.project, this.all).catch(() => {});
     }
     if (this.closed) return this.frameDrop();
     if (code === "owner-refused" && Date.now() - lastRefusedInvites > 15000) {
@@ -3458,20 +3874,26 @@ class Board {
   }
   async forget(removed = false) {
     const ownerID = this.ownerID;
+    const projectID = this.projectID;
+    const project = this.project;
+    const isAll = this.all;
     delete accepted[this.key];
     try { await dbPut("kv", "acceptedBoards", accepted); } catch {}
     this.close();
+    try { await artifactCachePurgeBoard(ownerID, projectID, project, isAll); } catch {}
     if (removed) {
       const hasOther = Object.keys(accepted).some(k => k.startsWith(ownerID + "/"))
         || [...boards.values()].some(b => b.ownerID === ownerID);
       if (!hasOther) {
         try { await pskDelete(ownerID); } catch {}
+        try { await artifactCachePurgeOwner(ownerID); } catch {}
       }
     }
     await syncDirectory();
   }
   close() {
     this.closed = true; queue.drop(this); channelPool.remove(this.key);
+    artifactCachePurgeBoard(this.ownerID, this.projectID, this.project, this.all).catch(() => {});
     if (this.ch) this.ch.end("closed");
     this.frameDrop(); this.el.remove(); boards.delete(this.key); saveOpen();
     if (current === this) show([...boards.values()][0] || null); else { renderBoards(); notifyPlane(); }
@@ -4098,6 +4520,7 @@ function paneShown() {
   for (const b of [$("#menu"), $("#fold")]) b.ariaExpanded = String(!unified && open);
   const sb = $("#shieldBtn");
   if (sb) sb.ariaExpanded = String(unified && open);
+  if (open) refreshArtifactCacheUI().catch(() => {});
   for (const b of boards.values()) b.tell();
 }
 const LOOKS = ["light", "dark", "auto"];
@@ -4227,6 +4650,7 @@ function signedOut() {
   const s = ws; ws = wsReady = null; wsWait = 1000; wsNext = 0; lastWsPongAt = 0;
   if (s) { try { s.onclose = s.onmessage = s.onopen = null; } catch {} s.close(); }
   dbDel("kv", "session");
+  artifactCachePurgeAll().catch(() => {});
   root.classList.remove("in", "drawer", "board-open", "band", "unified", "sec-open", "sec-legacy"); syncUnified(); paneShown(); lineUp(true);
   $("#account").hidden = false; $("#empty").hidden = true; $("#who").textContent = ""; $("#title").innerHTML = BRAND_HTML;
   showWelcome();
@@ -4368,7 +4792,7 @@ async function about() {
   $("#ownersN").textContent = String(pins.length);
   $("#owners").replaceChildren(...(pins.length ? await Promise.all(pins.map(async p => {
     const typed = h("input", { placeholder: `type ${p.ownerName} to forget`, autocomplete: "off" });
-    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.ownerID)); await pskDelete(p.ownerID); about(); } }, "Forget this key");
+    const forget = h("button", { disabled: true, onclick: async () => { await dbDel("pins", pinKey(p.ownerID)); await pskDelete(p.ownerID); await artifactCachePurgeOwner(p.ownerID); about(); } }, "Forget this key");
     typed.oninput = () => forget.disabled = typed.value !== p.ownerName;
     const meta = pskMeta.get(p.ownerID) || null;
     const pqText = meta ? `${pqTierLabel(meta)} (epoch ${meta.epoch})` : "Legacy v3 — upgrade to post-quantum security (scan a fresh in-person QR)";
@@ -4667,13 +5091,21 @@ async function start() {
   $("#add").onclick = addDevice;
   $("#about").ontoggle = () => $("#about").open && about();
   $("#owners-panel").ontoggle = () => $("#owners-panel").open && about();
+  const cachePanel = $("#cache-panel"), cacheEnabledEl = $("#cacheEnabled"), cacheClearEl = $("#cacheClear");
+  if (cachePanel) cachePanel.ontoggle = () => cachePanel.open && refreshArtifactCacheUI().catch(() => {});
+  if (cacheEnabledEl) cacheEnabledEl.onchange = e => { setArtifactCacheEnabled(e.target.checked).catch(() => {}); };
+  if (cacheClearEl) cacheClearEl.onclick = () => { artifactCachePurgeAll().catch(() => {}); };
   try { session = await dbGet("kv", "session"); name = (await dbGet("kv", "name")) || ""; } catch { return note("This browser keeps no storage for this page (a private window?), so the loader can't keep your keys.", true); }
+  await loadArtifactCachePref();
+  await artifactCacheSweep().catch(() => {});
+  await refreshArtifactCacheUI().catch(() => {});
   if (fragmentInvite && fragmentInvite.type === "bad") { note("This invite link is damaged. Ask for a new one.", true); fragmentInvite = null; }
   else if (fragmentInvite && !session) note(fragmentInvite.type === "enroll"
     ? "Sign in on the leased device to add this passkey."
     : "A board invite is waiting. Pick a name to join.", false);
   setInterval(() => qrTick().catch(() => {}), 15000);
   setInterval(() => sweepIdleChannels(), 30000);
+  setInterval(() => artifactCacheSweep().catch(() => {}), ARTIFACT_CACHE_SWEEP_MS);
   addEventListener("online", () => { qrTick().catch(() => {}); });
   async function bootWithSession() {
     if (!session) { clearStartupRetry(); $("#account").hidden = false; showWelcome(); return; }

@@ -1025,6 +1025,186 @@
       }
     }
 
+    // ---- Loader 3.2.0: Bounded on-device artifact cache (IndexedDB v3 + LRU + TTL + auto-purge) ----
+    {
+      const savedEnabled = artifactCacheEnabled;
+      const savedCfg = { ...artifactCacheConfig };
+      const attA = "0123456789abcdef01234567", attB = "fedcba9876543210fedcba98", attC = "aaaaaaaaaaaaaaaaaaaaaaaa";
+      const own1 = "11111111111111111111111111111111", own2 = "22222222222222222222222222222222";
+      const pid1 = "33333333333333333333333333333333", pid2 = "44444444444444444444444444444444";
+      const mkRes = (id, text, extra = {}) => {
+        const bytes = enc.encode(text);
+        const body = JSON.stringify({ id, name: "file.txt", mime: "text/plain; charset=utf-8", size: bytes.length, kind: "file", data: b64(bytes), ...extra });
+        return { status: 200, type: "application/json", body };
+      };
+      try {
+        // 1) Path parser: only immutable 24-hex /files/<id>/b64 routes match; progress-report & non-b64 excluded.
+        const pProj = parseArtifactCachePath(`/api/p/demo/chat/card-one/files/${attA}/b64`);
+        const pAll = parseArtifactCachePath(`/api/all/chat/files/${attA}/b64`);
+        const badPaths = [
+          "/api/p/demo/chat/_project/files/progress-report/b64",
+          `/api/p/demo/chat/card-one/files/${attA}`,
+          `/api/p/demo/chat/card-one/files/${attA}/download`,
+          `/api/p/demo/chat/card-one/files/${attA.toUpperCase()}/b64`,
+          "/api/p/demo/chat/card-one/files/short/b64",
+          "/api/p/demo/state",
+          "/api/p/demo/chat/card-one",
+          `/api/all/chat/files/${attA}/b64?x=1`,
+        ];
+        eq("3.2.0 parseArtifactCachePath accepts project & _all 24-hex /b64 only",
+          Boolean(pProj && pProj.projectID === "demo" && pProj.thread === "card-one" && pProj.attID === attA
+            && pAll && pAll.projectID === "_all" && pAll.thread === "_all" && pAll.attID === attA
+            && badPaths.every(p => parseArtifactCachePath(p) === null)), true);
+
+        const c1 = parseChatClearPath("POST", "/api/p/demo/chat/card-one/clear");
+        const c2 = parseChatClearPath("DELETE", "/api/p/demo/chat/card-one");
+        const c3 = parseChatClearPath("POST", "/api/all/chat/clear");
+        const c4 = parseChatClearPath("DELETE", "/api/all/chat");
+        eq("3.2.0 parseChatClearPath matches clear routes only",
+          Boolean(c1 && c1.projectID === "demo" && c1.thread === "card-one"
+            && c2 && c2.projectID === "demo" && c2.thread === "card-one"
+            && c3 && c3.projectID === "_all" && c3.thread === "_all"
+            && c4 && c4.projectID === "_all" && c4.thread === "_all"
+            && parseChatClearPath("GET", "/api/p/demo/chat/card-one") === null), true);
+
+        // 2) IndexedDB v3 has artifactCache alongside kv/pins/psks.
+        const db = await openDB();
+        eq("3.2.0 IndexedDB v3 creates artifactCache without dropping kv/pins/psks",
+          db.version >= 3 && db.objectStoreNames.contains("artifactCache")
+            && db.objectStoreNames.contains("kv") && db.objectStoreNames.contains("pins")
+            && db.objectStoreNames.contains("psks"), true);
+
+        // 3) Put/Get hit, TTL expiry, >5 MiB single-item skip, and non-200 refusal.
+        await artifactCachePurgeAll();
+        await setArtifactCacheEnabled(true);
+        const t0 = 1_700_000_000_000;
+        const metaA = { ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "card-one", attID: attA };
+        const keyA = artifactCacheKey(own1, "demo", "card-one", attA);
+        const wroteA = await artifactCachePut(metaA, mkRes(attA, "hello-world"), { now: t0 });
+        const hitA = await artifactCacheGet(keyA, { now: t0 + 1000 });
+        const expA = await artifactCacheGet(keyA, { now: t0 + ARTIFACT_CACHE_TTL_MS + 1 });
+        const afterExp = await dbAll("artifactCache");
+        const skip404 = await artifactCachePut(metaA, { status: 404, type: "application/json", body: '{"error":"not found"}' }, { now: t0 });
+        const skipBig = await artifactCachePut(metaA, mkRes(attA, "tiny", { size: MAX_DOWNLOAD + 1 }), { now: t0 });
+        const skipBadId = await artifactCachePut(metaA, mkRes(attB, "wrong-id"), { now: t0 });
+        eq("3.2.0 put/hit, TTL expiry eviction, non-200 / >5MiB / mismatched-id rejection",
+          wroteA && hitA && JSON.parse(hitA.body).id === attA && expA === null && afterExp.length === 0
+            && !skip404 && !skipBig && !skipBadId, true);
+
+        // 4) LRU eviction order: reading A makes A fresher than B, so inserting C evicts B (oldest lastUsedAt).
+        await artifactCachePurgeAll();
+        const rA = mkRes(attA, "A".repeat(200));
+        const rB = mkRes(attB, "B".repeat(200));
+        const rC = mkRes(attC, "C".repeat(200));
+        const bLen = enc.encode(rA.body).byteLength;
+        const cap = Math.floor(bLen * 2.5); // fits 2 entries, not 3
+        await artifactCachePut({ ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "t1", attID: attA }, rA, { now: t0, maxBytes: cap });
+        await artifactCachePut({ ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "t1", attID: attB }, rB, { now: t0 + 10, maxBytes: cap });
+        // Touch A so B is least recently used.
+        await artifactCacheGet(artifactCacheKey(own1, "demo", "t1", attA), { now: t0 + 20 });
+        await artifactCachePut({ ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "t1", attID: attC }, rC, { now: t0 + 30, maxBytes: cap });
+        const lruRows = await dbAll("artifactCache");
+        const lruIds = lruRows.map(r => r.attID).sort().join(",");
+        eq("3.2.0 LRU cap evicts least-recently-used entry (keeps touched A and new C)",
+          lruRows.length === 2 && lruIds === [attA, attC].sort().join(","), true);
+
+        // 5) Cross-owner & cross-board isolation: same attID & project slug under different owners never collide.
+        await artifactCachePurgeAll();
+        await artifactCachePut({ ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "t1", attID: attA }, mkRes(attA, "owner-1-secret"), { now: t0 });
+        await artifactCachePut({ ownerID: own2, projectID: "demo", boardProjectID: pid2, thread: "t1", attID: attA }, mkRes(attA, "owner-2-secret"), { now: t0 });
+        await artifactCachePut({ ownerID: own1, projectID: "_all", boardProjectID: pid1, thread: "_all", attID: attA }, mkRes(attA, "owner-1-all"), { now: t0 });
+        const g1 = await artifactCacheGet(artifactCacheKey(own1, "demo", "t1", attA), { now: t0 + 1 });
+        const g2 = await artifactCacheGet(artifactCacheKey(own2, "demo", "t1", attA), { now: t0 + 1 });
+        const gAll = await artifactCacheGet(artifactCacheKey(own1, "_all", "_all", attA), { now: t0 + 1 });
+        eq("3.2.0 cross-owner and _all/project isolation (zero collision on same attID/slug)",
+          atob(JSON.parse(g1.body).data) === "owner-1-secret"
+            && atob(JSON.parse(g2.body).data) === "owner-2-secret"
+            && atob(JSON.parse(gAll.body).data) === "owner-1-all", true);
+
+        // 6) Scoped purges: board purge removes own1/demo only; all-boards purge removes own1 entirely while keeping own2.
+        await artifactCachePut({ ownerID: own1, projectID: "demo", boardProjectID: pid1, thread: "t2", attID: attB }, mkRes(attB, "thread-2"), { now: t0 });
+        await artifactCachePurgeThread(own1, "demo", "t1");
+        const afterThread = (await dbAll("artifactCache")).map(r => r.key);
+        const threadKeptT2 = !afterThread.includes(artifactCacheKey(own1, "demo", "t1", attA))
+          && afterThread.includes(artifactCacheKey(own1, "demo", "t2", attB));
+        await artifactCachePurgeBoard(own1, pid1, "demo", true); // isAll wipes all of own1, preserves own2
+        const afterOwnerPurge = await dbAll("artifactCache");
+        eq("3.2.0 thread purge and all-boards owner purge preserve other scopes/owners",
+          threadKeptT2 && afterOwnerPurge.length === 1 && afterOwnerPurge[0].ownerID === own2, true);
+
+        // 7) Toggle-off disables caching, persists preference, and wipes existing entries immediately.
+        await setArtifactCacheEnabled(false);
+        const prefOff = await dbGet("kv", ARTIFACT_CACHE_PREF_KEY);
+        const rowsAfterOff = await dbAll("artifactCache");
+        const wroteWhileOff = await artifactCachePut(metaA, mkRes(attA, "blocked"), { now: t0 });
+        await setArtifactCacheEnabled(true);
+        const prefOn = await dbGet("kv", ARTIFACT_CACHE_PREF_KEY);
+        eq("3.2.0 toggle OFF wipes cache, blocks writes, and persists pref",
+          prefOff === false && rowsAfterOff.length === 0 && !wroteWhileOff && prefOn === true, true);
+
+        // 8) Board.prototype.fromPage integration: cache hit skips ch.request, progress-report skips cache,
+        //    /state missing artifacts & 403 lease_ended auto-purge.
+        await artifactCachePurgeAll();
+        let reqCalls = 0;
+        const sent = [];
+        const fakePort = { postMessage(m) { sent.push(m); } };
+        const fakeBoard = {
+          ownerID: own1, projectID: pid1, project: "demo", key: own1 + "/" + pid1, all: false,
+          closed: false, port: fakePort, accessTier: "guest", _lastLeaseEnded: null,
+          ch: {
+            over: false, state: "ready",
+            async request(method, path) {
+              reqCalls++;
+              if (path.endsWith(`/files/${attA}/b64`)) return mkRes(attA, "cached-via-fromPage");
+              if (path.endsWith("/files/progress-report/b64")) return { status: 200, type: "application/json", body: JSON.stringify({ id: "progress-report", name: "report.html", mime: "text/plain", size: 2, kind: "file", data: btoa("ok") }) };
+              if (path === "/api/p/demo/state") return { status: 200, type: "application/json", body: JSON.stringify({ viewer: { owner: false, guest: true }, artifacts: [] }) };
+              return { status: 404, type: "application/json", body: '{"error":"not found"}' };
+            },
+          },
+        };
+        const askFromPage = (id, method, path) => new Promise(ok => {
+          const prevLen = sent.length;
+          Board.prototype.fromPage.call(fakeBoard, { v: 1, t: "req", id, method, path }, fakePort);
+          const poll = () => { if (sent.length > prevLen) ok(sent[sent.length - 1]); else setTimeout(poll, 5); };
+          poll();
+        });
+        const r1 = await askFromPage(1, "GET", `/api/p/demo/chat/card-one/files/${attA}/b64`);
+        // Wait briefly for async artifactCachePut to commit.
+        for (let i = 0; i < 40 && (await dbAll("artifactCache")).length === 0; i++) await new Promise(r => setTimeout(r, 10));
+        const r2 = await askFromPage(2, "GET", `/api/p/demo/chat/card-one/files/${attA}/b64`);
+        const callsAfterHit = reqCalls;
+        await askFromPage(3, "GET", "/api/p/demo/chat/_project/files/progress-report/b64");
+        await askFromPage(4, "GET", "/api/p/demo/chat/_project/files/progress-report/b64");
+        const callsAfterReport = reqCalls;
+        // /state with empty artifacts prunes stale attA from cache.
+        await askFromPage(5, "GET", "/api/p/demo/state");
+        for (let i = 0; i < 40 && (await dbAll("artifactCache")).length > 0; i++) await new Promise(r => setTimeout(r, 10));
+        const prunedEmpty = (await dbAll("artifactCache")).length === 0;
+        // 403 on _all (lease_ended) purges all entries for owner.
+        await artifactCachePut({ ownerID: own1, projectID: "_all", boardProjectID: pid1, thread: "_all", attID: attB }, mkRes(attB, "all-secret"), { now: Date.now() });
+        const allBoard = {
+          ownerID: own1, projectID: pid1, project: "All boards", key: own1 + "/" + pid1, all: true,
+          closed: false, port: fakePort, _lastLeaseEnded: null,
+          ch: { over: false, state: "ready", async request() { return { status: 403, type: "application/json", body: '{"error":"owner lease ended","lease_ended":{"reason":"revoked"}}' }; } },
+        };
+        const rLease = await new Promise(ok => {
+          const prevLen = sent.length;
+          Board.prototype.fromPage.call(allBoard, { v: 1, t: "req", id: 6, method: "GET", path: "/api/all/state" }, fakePort);
+          const poll = () => { if (sent.length > prevLen) ok(sent[sent.length - 1]); else setTimeout(poll, 5); };
+          poll();
+        });
+        for (let i = 0; i < 40 && (await dbAll("artifactCache")).length > 0; i++) await new Promise(r => setTimeout(r, 10));
+        const leasePurged = rLease.status === 403 && (await dbAll("artifactCache")).length === 0;
+        eq("3.2.0 fromPage caches /b64 (0 WebRTC on hit), skips progress-report, prunes on /state & purges on _all 403",
+          r1.status === 200 && r2.status === 200 && r1.body === r2.body
+            && callsAfterHit === 1 && callsAfterReport === 3 && prunedEmpty && leasePurged, true);
+      } finally {
+        Object.assign(artifactCacheConfig, savedCfg);
+        await setArtifactCacheEnabled(savedEnabled);
+        await artifactCachePurgeAll();
+      }
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);
