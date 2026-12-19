@@ -289,6 +289,19 @@ def canonical_manifest_bytes(doc: dict[str, Any]) -> bytes:
     return (json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
 
 
+def json_loads_strict(text: str) -> Any:
+    """Parse JSON while rejecting duplicate keys in any object."""
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(text, object_pairs_hook=_no_dups)
+
+
 def load_slhdsa_module(explicit_path: str | None = None) -> Any:
     candidates: list[Path] = []
     if explicit_path:
@@ -547,7 +560,7 @@ def sign_manifest_bytes(
     manifest_bytes: bytes,
     seed: bytes,
 ) -> dict[str, Any]:
-    doc = validate_manifest_doc(json.loads(manifest_bytes.decode("utf-8")))
+    doc = validate_manifest_doc(json_loads_strict(manifest_bytes.decode("utf-8")))
     _ = doc
     pk = ed25519_public_key(seed)
     sig = ed25519_sign(seed, ED25519_DOMAIN_PREFIX + manifest_bytes)
@@ -583,7 +596,7 @@ def verify_manifest_bytes(
         want_sha = expected_manifest_sha256.strip().lower()
         if not hmac.compare_digest(got_sha, want_sha):
             raise ValueError(f"manifest SHA-256 mismatch: got {got_sha}, expected {want_sha}")
-    sig_doc = json.loads(sig_bytes.decode("utf-8"))
+    sig_doc = json_loads_strict(sig_bytes.decode("utf-8"))
     if not isinstance(sig_doc, dict):
         raise ValueError("signature file must be a JSON object")
     if sig_doc.get("schema") != SIG_SCHEMA:
@@ -602,6 +615,8 @@ def verify_manifest_bytes(
     sig = base64.b64decode(sig_b64, validate=True)
     if len(pk) != 32 or len(sig) != 64:
         raise ValueError("invalid Ed25519 pubkey or signature length")
+    if base64.b64encode(pk).decode("ascii") != pk_b64 or base64.b64encode(sig).decode("ascii") != sig_b64:
+        raise ValueError("non-canonical base64 in signature file")
     if not any(hmac.compare_digest(pk, cand) for cand in trusted_ed25519_pks):
         raise ValueError("release signing key is not in trusted pubkey set")
     key_id = ed25519_key_id(pk)
@@ -625,7 +640,7 @@ def verify_manifest_bytes(
         )
         slh_fp = slh_mod.pk_fingerprint(matched_slh_pk)
 
-    doc = validate_manifest_doc(json.loads(manifest_bytes.decode("utf-8")))
+    doc = validate_manifest_doc(json_loads_strict(manifest_bytes.decode("utf-8")))
     ver = doc["version"]
     if expected_version is not None and ver != expected_version:
         raise ValueError(f"manifest version {ver!r} != expected {expected_version!r}")
@@ -709,7 +724,7 @@ def cmd_manifest(ns: argparse.Namespace) -> int:
 def cmd_sign(ns: argparse.Namespace) -> int:
     manifest_path = Path(ns.manifest)
     manifest_bytes = read_regular_bytes(manifest_path, 256 * 1024)
-    doc = validate_manifest_doc(json.loads(manifest_bytes.decode("utf-8")))
+    doc = validate_manifest_doc(json_loads_strict(manifest_bytes.decode("utf-8")))
     seed, pk = load_ed25519_private_key(Path(ns.key))
     sig_doc = sign_manifest_bytes(manifest_bytes, seed)
     sig_out = Path(ns.out) if ns.out else manifest_path.with_name(manifest_path.name + ".sig")
@@ -800,18 +815,15 @@ def cmd_verify(ns: argparse.Namespace) -> int:
 
 def cmd_stage(ns: argparse.Namespace) -> int:
     root = Path(ns.root).resolve() if ns.root else ROOT
-    out_dir = Path(ns.out).resolve()
+    raw_out = Path(ns.out)
+    if os.path.islink(raw_out):
+        sys.exit(f"refusing to stage into symlink: {raw_out}")
+    out_dir = raw_out.resolve()
     manifest_path = Path(ns.manifest)
     sig_path = Path(ns.sig) if ns.sig else manifest_path.with_name(manifest_path.name + ".sig")
     manifest_bytes = read_regular_bytes(manifest_path, 256 * 1024)
     sig_bytes = read_regular_bytes(sig_path, 65536)
-    sig_doc = json.loads(sig_bytes.decode("utf-8"))
-    if ns.pubkey:
-        ed_pks = [parse_ed25519_pubkey_arg(p) for p in ns.pubkey]
-    else:
-        if not isinstance(sig_doc, dict) or not isinstance(sig_doc.get("pubkey"), str):
-            sys.exit("stage: signature missing pubkey")
-        ed_pks = [base64.b64decode(sig_doc["pubkey"], validate=True)]
+    ed_pks = [parse_ed25519_pubkey_arg(p) for p in ns.pubkey]
 
     slh_pks: list[bytes] = []
     slh_mod = None
@@ -839,8 +851,6 @@ def cmd_stage(ns: argparse.Namespace) -> int:
     ver = doc["version"]
     parse_semver(ver)
 
-    if os.path.islink(out_dir):
-        sys.exit(f"refusing to stage into symlink: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     vdir = out_dir / "v" / ver
     if os.path.islink(out_dir / "v") or os.path.islink(vdir):
@@ -952,7 +962,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--out", required=True, help="Output staging directory")
     st.add_argument("--manifest", required=True, help="Path to release.json")
     st.add_argument("--sig", help="Path to release.json.sig (default: <manifest>.sig)")
-    st.add_argument("--pubkey", action="append", default=[], help="Trusted Ed25519 pubkey(s) to verify before staging")
+    st.add_argument("--pubkey", action="append", required=True, help="Trusted Ed25519 pubkey(s) to verify before staging")
     st.add_argument("--slhdsa-sig", help="Path to release.json.slhdsa.sig")
     st.add_argument("--slhdsa-pubkey", action="append", default=[], help="Trusted SLH-DSA pubkey(s) to verify before staging")
     st.add_argument("--slhdsa-module", help="Optional path to bashboard/srv/slh_dsa.py")

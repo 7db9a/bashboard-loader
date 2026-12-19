@@ -1267,11 +1267,11 @@
 
       const downgrade = await makeSigned("3.2.0");
       const badDown = await verifyReleaseManifest(downgrade.raw, downgrade.sigObj, [relPkB64], "3.3.0");
-      eq("release manifest: downgrade rejected", badDown.ok && badDown.error, false);
+      eq("release manifest: downgrade rejected", badDown.ok === false && badDown.error === "not-an-upgrade", true);
 
       const replay = await makeSigned("3.3.0");
       const badReplay = await verifyReleaseManifest(replay.raw, replay.sigObj, [relPkB64], "3.3.0");
-      eq("release manifest: same-version replay rejected", badReplay.ok, false);
+      eq("release manifest: same-version replay rejected", badReplay.ok === false && badReplay.error === "not-an-upgrade", true);
 
       const badPath = await makeSigned("3.4.0", { versioned_path: "/v/9.9.9" });
       eq("release manifest: versioned_path mismatch rejected", (await verifyReleaseManifest(badPath.raw, badPath.sigObj, [relPkB64], "3.3.0")).ok, false);

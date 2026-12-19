@@ -6,7 +6,7 @@
 const VERSION = "3.3.0";
 const CACHE_NAME = "bashboard-loader-" + VERSION;
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "manifest.webmanifest", "icon.svg"];
-const FILE_HASHES = {"frame.html": "97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a", "icon.svg": "ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9", "index.html": "38eba1d9ee51a803ead09cdaa2e940141ce49dd56901582a2de8bdbef2849719", "loader.css": "48c340dcfeb0a1c6ed06167ab718cb72a8ea3e15f020318165967cba168a82d9", "loader.js": "a1a74f0e18abc19980b3baf73054e33ec44e86aa7fa02c0d8efa74d63c5ae07e", "manifest.webmanifest": "0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992"};
+const FILE_HASHES = {"frame.html": "97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a", "icon.svg": "ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9", "index.html": "4f5526a33a2326751fa59a28830bf9aa4923dc6f47927bc7ed2ce493604dbd5d", "loader.css": "48c340dcfeb0a1c6ed06167ab718cb72a8ea3e15f020318165967cba168a82d9", "loader.js": "b1f676ed95f8aa63e7c7c3f634c11f39dbca64cb7de3e3688e92403f32677b46", "manifest.webmanifest": "0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992"};
 const MAX_ARTIFACT = 5 * 1024 * 1024, ART_TTL = 5 * 60 * 1000, MAX_ARTIFACTS = 8;
 const artifacts = new Map();
 const base = new URL("./", self.location).href;
@@ -84,12 +84,13 @@ self.addEventListener("message", e => {
   if (!d || typeof d !== "object") return;
   if (d.t === "activate-update") {
     const reply = o => port && port.postMessage(o);
-    if (e.source && e.source.url) {
-      try {
-        if (new URL(e.source.url).origin !== self.location.origin) return reply({ ok: false, error: "bad-origin" });
-      } catch {
-        return reply({ ok: false, error: "bad-origin" });
-      }
+    if (!e.source || e.source.type !== "window" || typeof e.source.url !== "string") {
+      return reply({ ok: false, error: "bad-source" });
+    }
+    try {
+      if (new URL(e.source.url).origin !== self.location.origin) return reply({ ok: false, error: "bad-origin" });
+    } catch {
+      return reply({ ok: false, error: "bad-origin" });
     }
     if (typeof d.version !== "string" || d.version !== VERSION) {
       return reply({ ok: false, error: "version-mismatch" });

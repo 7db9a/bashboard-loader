@@ -5176,6 +5176,26 @@ async function verifyWaitingUpdate() {
         return { ok: false, error: "asset-hash-mismatch:" + f };
       }
     }
+    // Also verify what the waiting worker actually stored in its versioned Cache Storage
+    // during install, preventing a time-based split-view or poisoned waiting cache from activating.
+    if ("caches" in self) {
+      const waitCacheName = "bashboard-loader-" + verified.version;
+      const cacheNames = await caches.keys();
+      if (!cacheNames.includes(waitCacheName)) {
+        return { ok: false, error: "waiting-cache-missing" };
+      }
+      const waitCache = await caches.open(waitCacheName);
+      for (const f of FILES) {
+        if (f === "sw.js") continue;
+        const cachedRes = await waitCache.match(new URL(f, location.href).href);
+        if (!cachedRes || !cachedRes.ok) return { ok: false, error: "waiting-cache-missing:" + f };
+        const cBuf = new Uint8Array(await cachedRes.arrayBuffer());
+        if (cBuf.byteLength > RELEASE_MAX_ASSET) return { ok: false, error: "waiting-cache-too-large:" + f };
+        if (hex(await sha256(cBuf)) !== verified.manifest.files[f]) {
+          return { ok: false, error: "waiting-cache-mismatch:" + f };
+        }
+      }
+    }
     return verified;
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e || "update-verify-error") };
@@ -5195,44 +5215,56 @@ function initServiceWorkerUpdateGate() {
   function showUpdatePrompt(waiting, res) {
     const banner = $("#updateBanner"), text = $("#updateText"), nowBtn = $("#updateNow"), laterBtn = $("#updateLater");
     if (!banner || !text || !nowBtn || !laterBtn) return;
+    const showFailure = msg => {
+      banner.classList.add("warn");
+      text.textContent = msg;
+      nowBtn.hidden = true;
+      nowBtn.onclick = null;
+      laterBtn.textContent = "Dismiss";
+      laterBtn.onclick = () => { banner.hidden = true; };
+    };
     if (res.ok) {
       banner.classList.remove("warn");
       text.textContent = `Loader ${res.version} is available (signature verified)`;
       nowBtn.hidden = false;
       nowBtn.disabled = false;
       laterBtn.textContent = "Later";
-      nowBtn.onclick = () => {
+      nowBtn.onclick = async () => {
         nowBtn.disabled = true;
+        if (waiting.state !== "installed") {
+          showFailure(`Waiting loader update is no longer ready — staying on ${VERSION}`);
+          return;
+        }
+        // Re-verify manifest, live assets, and waiting cache right before activation (TOCTOU guard).
+        const recheck = await verifyWaitingUpdate();
+        if (!recheck.ok || recheck.version !== res.version || waiting.state !== "installed") {
+          showFailure(`Waiting loader update failed verification — staying on ${VERSION}`);
+          return;
+        }
+        const onCtrlChange = () => location.reload();
         if (!reloading) {
           reloading = true;
-          navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
+          navigator.serviceWorker.addEventListener("controllerchange", onCtrlChange, { once: true });
         }
         const ch = new MessageChannel();
         ch.port1.onmessage = ev => {
           if (!ev.data || !ev.data.ok) {
             reloading = false;
-            nowBtn.disabled = false;
-            banner.classList.add("warn");
-            text.textContent = `Waiting loader update refused activation — staying on ${VERSION}`;
-            nowBtn.hidden = true;
-            laterBtn.textContent = "Dismiss";
+            navigator.serviceWorker.removeEventListener("controllerchange", onCtrlChange);
+            showFailure(`Waiting loader update refused activation — staying on ${VERSION}`);
           }
         };
         try {
           waiting.postMessage({ t: "activate-update", version: res.version }, [ch.port2]);
         } catch {
           reloading = false;
-          nowBtn.disabled = false;
+          navigator.serviceWorker.removeEventListener("controllerchange", onCtrlChange);
+          showFailure(`Waiting loader update refused activation — staying on ${VERSION}`);
         }
       };
       laterBtn.onclick = () => { banner.hidden = true; };
     } else {
-      banner.classList.add("warn");
-      text.textContent = `Waiting loader update failed verification — staying on ${VERSION}`;
-      nowBtn.hidden = true;
-      nowBtn.onclick = null;
-      laterBtn.textContent = "Dismiss";
-      laterBtn.onclick = () => { banner.hidden = true; };
+      showFailure(`Waiting loader update failed verification — staying on ${VERSION}`);
     }
     banner.hidden = false;
   }
