@@ -1205,6 +1205,82 @@
       }
     }
 
+    // Phase 1 supply chain: strict semver comparison & WebCrypto signed release.json manifest verification.
+    {
+      eq("compareSemver ordering", [compareSemver("3.3.0", "3.4.0"), compareSemver("3.3.0", "3.3.0"), compareSemver("3.10.0", "3.3.9")].join(), "-1,0,1");
+      let badSem = false;
+      try { compareSemver("3.3", "3.4.0"); } catch { badSem = true; }
+      eq("compareSemver rejects non-strict semver", badSem, true);
+
+      const relSeed = fill(32, 0x42);
+      const relPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const relPkRaw = new Uint8Array(await crypto.subtle.exportKey("raw", relPair.publicKey));
+      const relPkB64 = b64(relPkRaw);
+      const relKeyId = hex(await sha256(relPkRaw)).slice(0, 16);
+      const otherPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const otherPkB64 = b64(new Uint8Array(await crypto.subtle.exportKey("raw", otherPair.publicKey)));
+
+      const sampleFiles = Object.fromEntries(FILES.map((f, i) => [f, (i + 1).toString(16).repeat(64).slice(0, 64)]));
+      const makeSigned = async (ver, overrides = {}, signer = relPair.privateKey, pkB64 = relPkB64, kid = relKeyId) => {
+        const doc = Object.assign({
+          built: "2026-12-18T12:00:00Z",
+          commit: "a".repeat(40),
+          files: sampleFiles,
+          schema: 1,
+          url: "https://loader.bashboard.org",
+          version: ver,
+          versioned_path: "/v/" + ver,
+        }, overrides);
+        const raw = enc.encode(JSON.stringify(doc) + "\n");
+        const sigRaw = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signer, concat(RELEASE_SIG_PREFIX, raw)));
+        const sigObj = {
+          alg: "ed25519",
+          domain: RELEASE_SIG_DOMAIN,
+          key_id: kid,
+          manifest_sha256: hex(await sha256(raw)),
+          pubkey: pkB64,
+          schema: 1,
+          sig: b64(sigRaw),
+        };
+        return { raw, sigObj };
+      };
+
+      const good = await makeSigned("3.4.0");
+      const okRes = await verifyReleaseManifest(good.raw, good.sigObj, [relPkB64], "3.3.0");
+      eq("release manifest: valid signed upgrade verifies", okRes.ok && okRes.version === "3.4.0" && okRes.keyId === relKeyId, true);
+
+      const emptyKeys = await verifyReleaseManifest(good.raw, good.sigObj, [], "3.3.0");
+      eq("release manifest: empty trusted pubkey list rejected", emptyKeys.ok, false);
+
+      const tamperedBytes = new Uint8Array(good.raw); tamperedBytes[0] ^= 0x20;
+      const badTamper = await verifyReleaseManifest(tamperedBytes, good.sigObj, [relPkB64], "3.3.0");
+      eq("release manifest: tampered bytes rejected", badTamper.ok, false);
+
+      const badSigBytes = unb64(good.sigObj.sig); badSigBytes[0] ^= 1;
+      const badSig = await verifyReleaseManifest(good.raw, Object.assign({}, good.sigObj, { sig: b64(badSigBytes) }), [relPkB64], "3.3.0");
+      eq("release manifest: corrupted signature rejected", badSig.ok, false);
+
+      const wrongKeyId = hex(await sha256(unb64(otherPkB64))).slice(0, 16);
+      const rogue = await makeSigned("3.4.0", {}, otherPair.privateKey, otherPkB64, wrongKeyId);
+      const badKey = await verifyReleaseManifest(rogue.raw, rogue.sigObj, [relPkB64], "3.3.0");
+      eq("release manifest: untrusted key substitution rejected", badKey.ok, false);
+
+      const downgrade = await makeSigned("3.2.0");
+      const badDown = await verifyReleaseManifest(downgrade.raw, downgrade.sigObj, [relPkB64], "3.3.0");
+      eq("release manifest: downgrade rejected", badDown.ok && badDown.error, false);
+
+      const replay = await makeSigned("3.3.0");
+      const badReplay = await verifyReleaseManifest(replay.raw, replay.sigObj, [relPkB64], "3.3.0");
+      eq("release manifest: same-version replay rejected", badReplay.ok, false);
+
+      const badPath = await makeSigned("3.4.0", { versioned_path: "/v/9.9.9" });
+      eq("release manifest: versioned_path mismatch rejected", (await verifyReleaseManifest(badPath.raw, badPath.sigObj, [relPkB64], "3.3.0")).ok, false);
+
+      const badFile = await makeSigned("3.4.0", { files: Object.assign({}, sampleFiles, { "../evil.js": "b".repeat(64) }) });
+      eq("release manifest: path traversal in files rejected", (await verifyReleaseManifest(badFile.raw, badFile.sigObj, [relPkB64], "3.3.0")).ok, false);
+      void relSeed;
+    }
+
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
     const p256D = "15057147042858407fc7b7f107f0446650644e08fec1b80495580cd858d86f40";
     const p256Pub = unb64(P256);

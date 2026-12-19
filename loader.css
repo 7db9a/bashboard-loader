@@ -83,6 +83,14 @@ ul { list-style: none; margin: 0; padding: 0; }
 code, .mono, .fp { font-family: ui-monospace, "SF Mono", Menlo, monospace; } .fp { overflow-wrap: anywhere; }
 .hint, .status, .quiet { color: var(--muted); } .error { color: var(--bad); } .small { font-size: 13px; }
 .loud { color: var(--bad); background: var(--badbg); border: 2px solid var(--bad); border-radius: 14px; padding: 12px 14px; font-weight: 600; }
+.update-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 12px 16px; padding: 10px 14px; border-radius: 14px; background: var(--panel); border: 1.5px solid var(--accent);
+  box-shadow: var(--float-shadow); font-size: 14px; }
+.update-banner.warn { color: var(--bad); background: var(--badbg); border-color: var(--bad); font-weight: 560; }
+.update-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; }
+.update-banner .pill { padding: 6px 14px; min-height: 36px; font-size: 13.5px; }
+html.in.unified .update-banner:not([hidden]) { margin: 12px 68px 12px 16px; }
+@media (max-width: 799px) { html.in.unified .update-banner:not([hidden]) { margin: calc(env(safe-area-inset-top) + 12px) 68px 12px 16px; } }
 
 /* the round opener, and the round buttons in the pane's head */
 .round { width: 48px; height: 48px; min-height: 0; padding: 0; border-radius: 50%; display: grid; place-items: center; flex: none;

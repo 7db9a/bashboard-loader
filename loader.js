@@ -3,9 +3,10 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.2.0";
+const VERSION = "3.3.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_ED25519 = true; // a test's copy turns this off to use the P-256 fallback
+const RELEASE_ED25519_PUBKEYS = []; // pinned offline Ed25519 release signing pubkeys (base64 raw 32B)
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
 const MAX_FRAME = 16384, MAX_BODY = 8 << 20, IN_FLIGHT = 8, MAX_DOWNLOAD = 5 * 1024 * 1024;
 const HIGH_WATER = 1024 * 1024, LOW_WATER = 256 * 1024;
@@ -5032,9 +5033,230 @@ function allowedAll(method, path) {
   return method === "DELETE" && (is("api", "p", "*", "notes", "*") || is("api", "plane", "drafts", "*"));
 }
 
+// ---------------------------------------------------------------- signed release manifest & SW update gate
+const RELEASE_SIG_DOMAIN = "bashboard-loader-release-v1";
+const RELEASE_SIG_PREFIX = enc.encode(RELEASE_SIG_DOMAIN + "\0");
+const RELEASE_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const RELEASE_HEX64_RE = /^[0-9a-f]{64}$/;
+const RELEASE_HEX40_RE = /^[0-9a-f]{40}$/;
+const RELEASE_BUILT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const RELEASE_MAX_MANIFEST = 256 * 1024;
+const RELEASE_MAX_ASSET = 1024 * 1024;
+
+function parseSemver(v) {
+  if (typeof v !== "string") return null;
+  const m = RELEASE_SEMVER_RE.exec(v);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a), pb = parseSemver(b);
+  if (!pa || !pb) throw new Error("bad semver");
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  return 0;
+}
+
+function isSafeManifestFile(name) {
+  if (typeof name !== "string" || !name || name.startsWith("/") || /[\\?#\0\r\n]/.test(name)) return false;
+  return name.split("/").every(seg => seg !== "" && seg !== "." && seg !== "..");
+}
+
+async function verifyReleaseManifest(manifestBytes, sigObj, trustedPubKeys, currentVersion) {
+  try {
+    if (!Array.isArray(trustedPubKeys) || trustedPubKeys.length === 0) {
+      return { ok: false, error: "no-trusted-pubkeys" };
+    }
+    const trusted = new Set();
+    for (const pk of trustedPubKeys) {
+      if (typeof pk !== "string") return { ok: false, error: "bad-trusted-pubkey" };
+      if (unb64(pk).length !== 32) return { ok: false, error: "bad-trusted-pubkey" };
+      trusted.add(pk);
+    }
+    let raw;
+    if (manifestBytes instanceof Uint8Array) raw = manifestBytes;
+    else if (manifestBytes instanceof ArrayBuffer) raw = new Uint8Array(manifestBytes);
+    else if (typeof manifestBytes === "string") raw = enc.encode(manifestBytes);
+    else return { ok: false, error: "bad-manifest-bytes" };
+    if (raw.byteLength === 0 || raw.byteLength > RELEASE_MAX_MANIFEST) {
+      return { ok: false, error: "manifest-size" };
+    }
+    if (!sigObj || typeof sigObj !== "object" || Array.isArray(sigObj)) {
+      return { ok: false, error: "bad-sig-object" };
+    }
+    if (sigObj.schema !== 1 || sigObj.alg !== "ed25519" || sigObj.domain !== RELEASE_SIG_DOMAIN) {
+      return { ok: false, error: "bad-sig-metadata" };
+    }
+    if (typeof sigObj.manifest_sha256 !== "string" || !RELEASE_HEX64_RE.test(sigObj.manifest_sha256)) {
+      return { ok: false, error: "bad-sig-digest" };
+    }
+    const gotManifestSha = hex(await sha256(raw));
+    if (gotManifestSha !== sigObj.manifest_sha256) {
+      return { ok: false, error: "manifest-sha256-mismatch" };
+    }
+    if (typeof sigObj.pubkey !== "string" || !trusted.has(sigObj.pubkey)) {
+      return { ok: false, error: "untrusted-pubkey" };
+    }
+    if (typeof sigObj.sig !== "string") {
+      return { ok: false, error: "bad-sig" };
+    }
+    const pkBytes = unb64(sigObj.pubkey), sigBytes = unb64(sigObj.sig);
+    if (pkBytes.length !== 32 || sigBytes.length !== 64) {
+      return { ok: false, error: "bad-key-or-sig-length" };
+    }
+    const keyId = hex(await sha256(pkBytes)).slice(0, 16);
+    if (sigObj.key_id !== keyId) {
+      return { ok: false, error: "key-id-mismatch" };
+    }
+    const key = await crypto.subtle.importKey("raw", pkBytes, KEYGEN.ed25519, false, ["verify"]);
+    const valid = await crypto.subtle.verify(SIGN.ed25519, key, sigBytes, concat(RELEASE_SIG_PREFIX, raw));
+    if (!valid) {
+      return { ok: false, error: "invalid-signature" };
+    }
+    const manifest = JSON.parse(dec.decode(raw));
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return { ok: false, error: "bad-manifest-json" };
+    }
+    if (manifest.schema !== 1 || !parseSemver(manifest.version)) {
+      return { ok: false, error: "bad-manifest-version" };
+    }
+    if (manifest.versioned_path !== "/v/" + manifest.version) {
+      return { ok: false, error: "bad-versioned-path" };
+    }
+    if (typeof manifest.commit !== "string" || !RELEASE_HEX40_RE.test(manifest.commit)) {
+      return { ok: false, error: "bad-manifest-commit" };
+    }
+    if (typeof manifest.built !== "string" || !RELEASE_BUILT_RE.test(manifest.built)) {
+      return { ok: false, error: "bad-manifest-built" };
+    }
+    if (!manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) {
+      return { ok: false, error: "missing-manifest-files" };
+    }
+    for (const [fname, fhash] of Object.entries(manifest.files)) {
+      if (!isSafeManifestFile(fname) || typeof fhash !== "string" || !RELEASE_HEX64_RE.test(fhash)) {
+        return { ok: false, error: "bad-manifest-file-entry" };
+      }
+    }
+    for (const reqFile of FILES) {
+      if (!Object.prototype.hasOwnProperty.call(manifest.files, reqFile)) {
+        return { ok: false, error: "missing-live-file:" + reqFile };
+      }
+    }
+    if (currentVersion !== undefined && currentVersion !== null) {
+      if (compareSemver(manifest.version, currentVersion) <= 0) {
+        return { ok: false, error: "not-an-upgrade" };
+      }
+    }
+    return { ok: true, version: manifest.version, manifest, manifestSha256: gotManifestSha, keyId };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e || "verify-error") };
+  }
+}
+
+async function verifyWaitingUpdate() {
+  try {
+    const [mRes, sRes] = await Promise.all([
+      fetch("release.json", { cache: "no-store" }),
+      fetch("release.json.sig", { cache: "no-store" }),
+    ]);
+    if (!mRes.ok || !sRes.ok) return { ok: false, error: "manifest-fetch-failed" };
+    const mBytes = new Uint8Array(await mRes.arrayBuffer());
+    const sText = await sRes.text();
+    if (sText.length > 65536) return { ok: false, error: "sig-too-large" };
+    const verified = await verifyReleaseManifest(mBytes, JSON.parse(sText), RELEASE_ED25519_PUBKEYS, VERSION);
+    if (!verified.ok) return verified;
+    // Verify the live served sw.js and every live file against the signed manifest before allowing activation.
+    // Query-string bypasses the active SW's cache so we inspect the origin's incoming release bytes.
+    for (const f of FILES) {
+      const url = f === "sw.js" ? "sw.js" : (f + "?update-check=" + encodeURIComponent(verified.version));
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return { ok: false, error: "asset-fetch-failed:" + f };
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength > RELEASE_MAX_ASSET) return { ok: false, error: "asset-too-large:" + f };
+      if (hex(await sha256(buf)) !== verified.manifest.files[f]) {
+        return { ok: false, error: "asset-hash-mismatch:" + f };
+      }
+    }
+    return verified;
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e || "update-verify-error") };
+  }
+}
+
+function initServiceWorkerUpdateGate() {
+  if (!("serviceWorker" in navigator)) return;
+  let checkedWaiting = null;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("message", e => {
+    const d = e.data;
+    if (d && d.t === "cache-integrity-error") {
+      note(`Loader integrity check failed for ${String(d.file || "an asset")}. Do not continue until the origin is checked.`, true);
+    }
+  });
+  function showUpdatePrompt(waiting, res) {
+    const banner = $("#updateBanner"), text = $("#updateText"), nowBtn = $("#updateNow"), laterBtn = $("#updateLater");
+    if (!banner || !text || !nowBtn || !laterBtn) return;
+    if (res.ok) {
+      banner.classList.remove("warn");
+      text.textContent = `Loader ${res.version} is available (signature verified)`;
+      nowBtn.hidden = false;
+      nowBtn.disabled = false;
+      laterBtn.textContent = "Later";
+      nowBtn.onclick = () => {
+        nowBtn.disabled = true;
+        if (!reloading) {
+          reloading = true;
+          navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
+        }
+        const ch = new MessageChannel();
+        ch.port1.onmessage = ev => {
+          if (!ev.data || !ev.data.ok) {
+            reloading = false;
+            nowBtn.disabled = false;
+            banner.classList.add("warn");
+            text.textContent = `Waiting loader update refused activation — staying on ${VERSION}`;
+            nowBtn.hidden = true;
+            laterBtn.textContent = "Dismiss";
+          }
+        };
+        try {
+          waiting.postMessage({ t: "activate-update", version: res.version }, [ch.port2]);
+        } catch {
+          reloading = false;
+          nowBtn.disabled = false;
+        }
+      };
+      laterBtn.onclick = () => { banner.hidden = true; };
+    } else {
+      banner.classList.add("warn");
+      text.textContent = `Waiting loader update failed verification — staying on ${VERSION}`;
+      nowBtn.hidden = true;
+      nowBtn.onclick = null;
+      laterBtn.textContent = "Dismiss";
+      laterBtn.onclick = () => { banner.hidden = true; };
+    }
+    banner.hidden = false;
+  }
+  async function inspectWaiting(waiting) {
+    if (!waiting || waiting === checkedWaiting) return;
+    checkedWaiting = waiting;
+    const res = await verifyWaitingUpdate();
+    showUpdatePrompt(waiting, res);
+  }
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(reg => {
+    if (reg.waiting && navigator.serviceWorker.controller) inspectWaiting(reg.waiting);
+    reg.addEventListener("updatefound", () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed" && navigator.serviceWorker.controller) inspectWaiting(installing);
+      });
+    });
+  }).catch(() => {});
+}
+
 async function start() {
   if (top !== self) { document.body.textContent = "The loader doesn't run inside another page."; return; }
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+  initServiceWorkerUpdateGate();
   $("#version").textContent = VERSION;
   $("#make").onclick = makeAccount;
   $("#signout").onclick = signOut;

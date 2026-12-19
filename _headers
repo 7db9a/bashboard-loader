@@ -1,0 +1,30 @@
+# Static-edge response headers template (Cloudflare Pages / Netlify / Caddy reference).
+# GitHub Pages ignores this file; self-hosted or edge deployments that support _headers
+# gain header-enforced frame-ancestors, HSTS, nosniff, COOP/CORP, and immutable /v/* caching.
+
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src data:; manifest-src 'self'; worker-src 'self'; frame-src 'self' blob:; connect-src 'self' https://dash.bashboard.org wss://dash.bashboard.org; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Frame-Options: DENY
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+
+/frame.html
+  Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'
+
+/v/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/release.json
+  Cache-Control: no-cache
+
+/release.json.sig
+  Cache-Control: no-cache
+
+/release.json.slhdsa.sig
+  Cache-Control: no-cache
+
+/sw.js
+  Cache-Control: no-cache

@@ -1,4 +1,4 @@
-# Bashboard loader — 3.0.0
+# Bashboard loader — 3.3.0
 
 The page a guest opens to see a board someone shares with them:
 **https://loader.bashboard.org**. You make a code, send it to the person who wants to
@@ -11,7 +11,7 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.2.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.3.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
@@ -175,15 +175,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `6c9f4d085ad12e93fa27db7b6cc34aff99a15d3c916b951dcff36900eaa94134` |
-| `loader.js` | `6efc35ae9e3d66c29ae2ceb54eff37dabe4bfd583dc64ef4c677714b6365a5cb` |
-| `loader.css` | `6d6e9acf67ac4bd8717c98f89ed19147faa98735e8c1614c211a9de3dd257b90` |
+| `index.html` | `38eba1d9ee51a803ead09cdaa2e940141ce49dd56901582a2de8bdbef2849719` |
+| `loader.js` | `a1a74f0e18abc19980b3baf73054e33ec44e86aa7fa02c0d8efa74d63c5ae07e` |
+| `loader.css` | `48c340dcfeb0a1c6ed06167ab718cb72a8ea3e15f020318165967cba168a82d9` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `bc6e208074d2ae5ff9cfd3f7ca7f05858f65fbfa33edad5c33248aedbadaef06` |
+| `sw.js` | `5906dff2315da915096b7e94b842d679a7161dc1d4af3013fc36619539197f9c` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `51d70061c58023b2064850b0a2ba4f126bfea4b91edb11d07000d4d7465a1d8b` |
+| `test/test.js` | `5e82bdab1cf38da3294c9cb80e2264a49a65ad4dd9d4f6e6efe6b72f00ed1888` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -416,15 +416,73 @@ machine is asleep is remembered and retried when you next open that board.
 The new device's own code is the same `BB1` code; the old device decodes it, not a
 username. The wire messages are in the bashboard's `link/PROTOCOL.md` v3.
 
-## Offline
+## Offline and the service worker update gate
 
 The service worker caches the loader's own files (`index.html`, `loader.js`,
-`loader.css`, `frame.html`, the manifest and the icon) when it installs, and serves them
-on every visit; it leaves every other request alone, so nothing from the rendezvous or a
-board page is cached by the service worker (optional bounded caching of already-fetched
-immutable chat attachments lives in IndexedDB's `artifactCache` above). A board itself
-needs its owner's machine online. A new release changes `VERSION` in `sw.js`; the browser
-then installs the new files all at once.
+`loader.css`, `frame.html`, the manifest and the icon) under a versioned cache name
+(`bashboard-loader-<VERSION>`), verifies every file's SHA-256 against `FILE_HASHES`
+during `install` and again before serving from cache, and leaves every other request
+alone (the worker never caches rendezvous or board data. The optional artifact cache uses IndexedDB). A board itself needs its
+owner's machine online.
+
+**Explicit update gate (`updateViaCache: "none"`, no automatic `skipWaiting()`):**
+`loader.js` registers `sw.js` with `{ updateViaCache: "none" }` so HTTP caches cannot
+serve a stale worker script, and `sw.js` deliberately omits `self.skipWaiting()` during
+`install`. When a returning visitor's browser downloads a new `sw.js`, the new worker
+waits while the active page fetches `release.json`, `release.json.sig`, and the incoming
+live files with `{ cache: "no-store" }`, verifies the domain-separated Ed25519 signature
+against the pinned `RELEASE_ED25519_PUBKEYS`, checks that the version is strictly newer
+than `VERSION` (rejecting downgrades and replays), and checks every live file's SHA-256.
+Only when verification passes does the page offer an explicit **Update now** prompt that
+messages `{ t: "activate-update", version }` to promote the waiting worker; if
+verification fails, the page warns the user and never activates the waiting worker. If a
+cached entry fails its serve-time SHA-256 check (for example, cache poisoning by a
+waiting worker), `sw.js` deletes the corrupted entry, returns HTTP `503`, and alerts the
+page.
+
+**What this protects — and its limits:**
+- **Protects against:** partial compromise (a CDN/mirror serving a modified asset without
+  a matching signed manifest), cache poisoning by an unactivated waiting worker, and
+  accidental or unsigned deploys for returning visitors who already have an honest worker
+  installed.
+- **Does NOT protect against:** a full origin compromise (an attacker who controls
+  `loader.bashboard.org` can serve a malicious `sw.js`, return HTTP 404/410 for `sw.js`
+  to unregister the honest worker, or serve malicious `index.html` to a first-time
+  visitor or a browser whose storage was evicted — e.g. iOS Safari after 7 days without
+  home-screen installation). A service worker cannot intercept its own browser-initiated
+  update check; this gate is defense in depth, not a replacement for origin integrity.
+
+## Signed releases, immutable `/v/<version>/`, and `_headers`
+
+`tools/hashes.py` supports offline-signed releases in addition to the default SRI/hash
+sync:
+
+- `python3 -I tools/hashes.py keygen --out /path/outside/repo/loader-release.key`:
+  generates an offline mode-`0600` Ed25519 signing key and `.pub` file (refusing to write
+  inside a git worktree).
+- `python3 -I tools/hashes.py manifest --sync --out release.json`: runs the
+  zero-circularity pipeline (update SRI in `index.html` → update `FILE_HASHES` in `sw.js`
+  → hash all 7 live files + 2 test files → update `README.md`) and emits canonical
+  `release.json` (`schema: 1`, `version`, `versioned_path: "/v/<version>"`, `commit`,
+  `built`, `files`, `test_files`).
+- `python3 -I tools/hashes.py sign --manifest release.json --key /path/to/key [--slhdsa-key /path/to/slhdsa.key] [--pin /path/to/bashboard/link/loader.json]`:
+  writes domain-separated `release.json.sig` (`bashboard-loader-release-v1\0` + raw
+  `release.json` bytes), optional FIPS 205 `SLH-DSA-SHA2-256s` dual signature
+  `release.json.slhdsa.sig` (reusing Bashboard's `srv/slh_dsa.py`), and an optional
+  signed `link/loader.json` pin (`manifest_sha256`, `release_pubkeys`, `require_signed`,
+  `versioned_path`, optional `slhdsa_pubkeys`).
+- `python3 -I tools/hashes.py stage --out /path/to/stage --manifest release.json --sig release.json.sig --pubkey /path/to/key.pub [--include-headers]`:
+  stages immutable `/v/<version>/` copies alongside the root files and post-validates
+  every staged SHA-256.
+- `_headers` is a static-edge response header template (for Cloudflare Pages, Netlify, or
+  Caddy) adding header-enforced `Content-Security-Policy` with `frame-ancestors 'none'`,
+  `X-Frame-Options: DENY`, HSTS, `X-Content-Type-Options: nosniff`, COOP/CORP, and
+  `Cache-Control: public, max-age=31536000, immutable` on `/v/*`. GitHub Pages ignores
+  `_headers`.
+
+Taking a new loader release on stays the owner's explicit decision: never publish
+`bashboard-loader` or land a bumped `link/loader.json` pin without explicit owner
+approval.
 
 ## Auditing it
 
@@ -466,8 +524,13 @@ base. No server-side loader code or build step is needed. For your own rendezvou
    origin in the rendezvous `-origins` configuration.
 5. Verify the pin against the served release, exercise invites and owner step-up,
    and follow the [loader operations checklist](https://github.com/7db9a/bashboard/blob/main/docs/loader-ops-checklist.md)
-   for DNS, publishing, monitoring and recovery. A new WebAuthn RP origin needs
-   appropriate enrollment; existing origin-scoped browser storage does not move.
+   for DNS, publishing, monitoring and recovery. **Origin migration & passkey warning:**
+   moving the loader to a new HTTPS origin creates fresh origin-scoped browser storage
+   (existing guests become new devices and need a fresh invite/vouch) and changes the
+   WebAuthn RP ID (`BASHBOARD_OWNER_RP_ID` / `BASHBOARD_OWNER_ORIGIN`), so existing owner
+   passkeys cannot migrate and must be re-enrolled on the new origin. Configure
+   `BASHBOARD_LOADER_URL` on `bashboard-link`, `-loader-url` for live probing, and
+   `rendezvous -origins` to allow the new origin.
 
 For local-only development, loopback HTTP is a secure-context exception. Use the
 rewritten-copy instructions below; do not weaken production CSP or republish a
