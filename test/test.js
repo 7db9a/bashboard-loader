@@ -1306,6 +1306,11 @@
         devPQ.alg === "slh-dsa-sha2-128f" && s1 !== s2 &&
         await verifyOwner(devPQ.key, s1, "multi-tab-msg-1", devPQ.alg) &&
         await verifyOwner(devPQ.key, s2, "multi-tab-msg-1", devPQ.alg), true);
+      let badSkCaught = false, badPkCaught = false;
+      try { validateStoredDevice({ ...devPQ, sk: devPQ.sk.slice(0, 10) }); } catch { badSkCaught = true; }
+      try { const badSk = devPQ.sk.slice(); badSk[badSk.length - 1] ^= 1; validateStoredDevice({ ...devPQ, sk: badSk }); } catch { badPkCaught = true; }
+      eq("3.2.0 validateStoredDevice accepts valid & rejects corrupted SLH-DSA device record",
+        validateStoredDevice(devPQ) === devPQ && badSkCaught && badPkCaught, true);
 
       // v4 PQ QR fragments (82 / 98 / 114 bytes) & QR v10 rendering.
       const sec32 = new Uint8Array(32).fill(0x42);

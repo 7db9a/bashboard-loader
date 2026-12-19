@@ -1738,9 +1738,22 @@ async function isOwnerPQPinned(ownerID) {
 
 let session = null, device = null, name = ""; // session {id, token, expires}; device {alg,key,priv,label,id}
 let activeCode = null, spentCodes = [], activeVouch = null, spentVouches = [], freshLine = "";
+function validateStoredDevice(d) {
+  if (!d || typeof d !== "object" || typeof d.alg !== "string" || typeof d.key !== "string") {
+    throw new Error("corrupted device key record");
+  }
+  if (isSLHDSAAlg(d.alg)) {
+    const sp = SLH_PARAMS[d.alg];
+    const sk = d.sk instanceof Uint8Array ? d.sk : (typeof d.sk === "string" ? unb64(d.sk) : null);
+    if (!sk || sk.length !== sp.skLen) throw new Error("corrupted SLH-DSA device key length");
+    if (b64(sk.subarray(2 * sp.n, 4 * sp.n)) !== d.key) throw new Error("corrupted SLH-DSA device public key mismatch");
+  }
+  return d;
+}
 async function loadDevice() {
   device = await dbGet("kv", "device");
   if (!device) { device = { ...(await newDeviceKey()), label: defaultLabel() }; await dbPut("kv", "device", device); }
+  validateStoredDevice(device);
   device.id = await accountID(device.alg, device.key);
 }
 function defaultLabel() {
@@ -2501,6 +2514,7 @@ async function refreshSession(staleToken = session && session.token) {
     if (!device) {
       const savedDev = await dbGet("kv", "device").catch(() => null);
       if (!savedDev) throw new Failure("unauthorized", false, { status: 401, transient: false });
+      validateStoredDevice(savedDev);
       device = savedDev;
       device.id = await accountID(device.alg, device.key);
     }
@@ -5847,6 +5861,7 @@ async function start() {
     if (!session) { clearStartupRetry(); $("#account").hidden = false; showWelcome(); return; }
     const savedDev = await dbGet("kv", "device").catch(() => null);
     if (!savedDev) { signedOut(); return; }
+    try { validateStoredDevice(savedDev); } catch { signedOut(); note("This browser's saved device key was damaged.", true); return; }
     device = savedDev;
     device.id = await accountID(device.alg, device.key);
     if (!session.expires || Date.parse(session.expires) < Date.now() + 60000) {
