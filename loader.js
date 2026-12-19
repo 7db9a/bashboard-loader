@@ -543,6 +543,16 @@ function parseFragmentInvite(hash) {
     return { v: 4, type, tag: raw[0], projectID: hex(raw.slice(1, 17)),
       secret: b64(raw.slice(17, 49)), ownerAlg, ownerKey: b64(raw.slice(50)) };
   }
+  // Mode 2 Profile 2C invite (tag 0x15, 81 B): strictly disjoint from Mode 1 0x11/0x12/0x13 (DS-6).
+  if (raw.length === 81 && raw[0] === 0x15) {
+    const inviteUUID = raw.slice(17, 33), ownerUUID = raw.slice(33, 49), sAuth = raw.slice(49, 81);
+    const nonZero = a => a.some(b => b !== 0);
+    if (!nonZero(inviteUUID) || !nonZero(ownerUUID) || !nonZero(sAuth))
+      throw new Error("this Mode 2 invite link is damaged");
+    return { v: 4, type: "mode2-sauth", tag: 0x15, pqMode: "kem", authMode: "sauth",
+      projectID: hex(raw.slice(1, 17)), inviteUUID: hex(inviteUUID), ownerUUID: hex(ownerUUID),
+      sAuth: b64(sAuth) };
+  }
   if (raw.length >= 2 + 32 + 32 + 1 && raw[0] === 0x14) {
     return { v: 4, type: "vouch", tag: 0x14, raw: s };
   }
@@ -733,6 +743,8 @@ const V4_HEADER_BYTES = 14, V4_TAG_BYTES = 16, V4_FRAME_OVERHEAD = 30, V4_MAX_CH
 const V4_KEY_GEN_LIMIT = 1 << 23, V4_SEQ_LIMIT = 4294967296;
 const V4_DIR_O2G = 0x01, V4_DIR_G2O = 0x02;
 const V4_PQ_MODE_PSK = "psk", V4_PQ_SUITE_PSK_V1 = "psk-v1";
+const V4_PQ_MODE_KEM = "kem", V4_PQ_SUITE_FHQC5_AES_V1 = "fhqc5-aes-v1", V4_PQ_SUITE_FHQC5_SHAKE_V1 = "fhqc5-shake-v1";
+const V4_AUTH_MODE_SAS = "sas", V4_AUTH_MODE_SLHDSA = "slhdsa", V4_AUTH_MODE_SAUTH = "sauth";
 const V4_REKEY_INTERVAL_MS = 15 * 60 * 1000, V4_REKEY_BYTES = 10 * 1024 * 1024, V4_REKEY_FRAMES = 10000;
 
 function zeroBytes(b) { if (b && typeof b.fill === "function") b.fill(0); }
@@ -760,8 +772,26 @@ async function hkdfSha256(ikmBytes, saltBytes, infoBytes, len = 32) {
   return new Uint8Array(await crypto.subtle.deriveBits(
     { name: "HKDF", hash: "SHA-256", salt: saltBytes, info: infoBytes }, k, len * 8));
 }
+function v4ValidateCipherSuite(pqMode, pqSuite) {
+  if (pqMode === V4_PQ_MODE_PSK) return pqSuite === V4_PQ_SUITE_PSK_V1;
+  if (pqMode === V4_PQ_MODE_KEM) return pqSuite === V4_PQ_SUITE_FHQC5_AES_V1 || pqSuite === V4_PQ_SUITE_FHQC5_SHAKE_V1;
+  return false;
+}
 function v4ValidateHello(v, pqMode, pqSuite, authMode) {
-  return v === V4_VERSION && pqMode === V4_PQ_MODE_PSK && pqSuite === V4_PQ_SUITE_PSK_V1 && (!authMode || authMode === "");
+  if (v !== V4_VERSION) return false;
+  if (pqMode === V4_PQ_MODE_PSK) return pqSuite === V4_PQ_SUITE_PSK_V1 && (!authMode || authMode === "");
+  if (pqMode === V4_PQ_MODE_KEM) {
+    return (pqSuite === V4_PQ_SUITE_FHQC5_AES_V1 || pqSuite === V4_PQ_SUITE_FHQC5_SHAKE_V1) &&
+      (authMode === V4_AUTH_MODE_SAS || authMode === V4_AUTH_MODE_SLHDSA || authMode === V4_AUTH_MODE_SAUTH);
+  }
+  return false;
+}
+function v4CheckTranscriptField(name, val, allowSpace) {
+  const s = String(val ?? ""), min = allowSpace ? 0x20 : 0x21;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < min || c > 0x7e) throw new Error(`v4 transcript field ${name} contains disallowed byte`);
+  }
 }
 function v4ChannelID(ownerID, deviceID) {
   if (!ownerID || !deviceID) throw new Error("owner_id and device_id must be non-empty");
@@ -787,6 +817,14 @@ async function v4DeriveCK0(secretBytes, channelID) {
   return hkdfSha256(secretBytes, enc.encode("bashboard-psk-root-v4"), lp16(enc.encode(channelID)), 32);
 }
 async function v4TranscriptHash(channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch) {
+  // BB-8: reject CR/LF/control/non-ASCII in newline-delimited fields while allowing '\n' in lp(channelID) and ' ' in FPs.
+  v4CheckTranscriptField("project_id", projectID, false);
+  v4CheckTranscriptField("owner_fp", ownerFP, true);
+  v4CheckTranscriptField("guest_fp", guestFP, true);
+  v4CheckTranscriptField("owner_nonce", ownerNonce, false);
+  v4CheckTranscriptField("guest_nonce", guestNonce, false);
+  v4CheckTranscriptField("pq_mode", pqMode, false);
+  v4CheckTranscriptField("pq_suite", pqSuite, false);
   return sha256(concat(
     enc.encode("bashboard-v4-transcript\n"),
     lp16(enc.encode(channelID)), enc.encode("\n"),
@@ -1003,7 +1041,7 @@ class V4ChannelCipher {
   }
   static async create(role, channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch, ck, now = Date.now()) {
     if (role !== "owner" && role !== "guest") throw new Error("invalid v4 role");
-    if (!v4ValidateHello(V4_VERSION, pqMode, pqSuite, "")) throw new Error("unsupported pq_mode or pq_suite");
+    if (!v4ValidateCipherSuite(pqMode, pqSuite)) throw new Error("unsupported pq_mode or pq_suite");
     const th = await v4TranscriptHash(channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch);
     const roots = await v4DeriveChannelRoots(ck, th);
     try {
@@ -1023,6 +1061,472 @@ class V4ChannelCipher {
     if (this.send) this.send.poison();
     if (this.recv) this.recv.poison();
   }
+}
+
+// ---------------------------------------------------------------- Unified FSR-v4 Mode 2 (Optional Lazy pq-kem.wasm, ABI v3)
+// Mode 1 NEVER calls into this section and NEVER fetches, compiles, or instantiates pq-kem.wasm.
+// Mode 2 (pq_mode === "kem") lazily fetches pq-kem.wasm, verifies its pinned SHA-256 BEFORE
+// WebAssembly.compile, checks 0 imports and abi_version() === 3, instantiates a fresh
+// single-use WebAssembly.Instance per handshake (GD-2), and unconditionally calls kem_wipe().
+const MODE2_WASM_URL = "pq-kem.wasm";
+// Pinned SHA-256 of Gandalf ba5f88d dual-suite pq-kem.wasm (FrodoKEM-1344-AES/SHAKE + HQC-5, ABI v3).
+const MODE2_WASM_SHA256 = "1559dcae872bbd5e5c4ea45a4755576cba61fc1b2bd11a3e35ea28c09ab09dd0";
+const MODE2_WASM_ABI_VERSION = 3;
+const MODE2_CHUNK_BYTES = 16384;
+const MODE2_MAX_BOOTSTRAP_BYTES = 131072; // 128 KiB
+const MODE2_SAS_TIMEOUT_MS = 120000;      // DS-4: <= 120 s
+const MODE2_SUITE_IDS = Object.freeze({ [V4_PQ_SUITE_FHQC5_AES_V1]: 0x03, [V4_PQ_SUITE_FHQC5_SHAKE_V1]: 0x04 });
+const MODE2_AUTH_IDS = Object.freeze({ [V4_AUTH_MODE_SAS]: 0x01, [V4_AUTH_MODE_SLHDSA]: 0x02, [V4_AUTH_MODE_SAUTH]: 0x03 });
+const MODE2_FRODO1344_EK = 21520, MODE2_HQC5_EK = 7237, MODE2_FRODO1344_CT = 21696, MODE2_HQC5_CT = 14421;
+const MODE2_TOTAL_EK = MODE2_FRODO1344_EK + MODE2_HQC5_EK;   // 28,757 B
+const MODE2_TOTAL_CT = MODE2_FRODO1344_CT + MODE2_HQC5_CT;   // 36,117 B
+const MODE2_MSG1_LEN = 2 + 32 + 1 + MODE2_TOTAL_EK;          // 28,792 B
+const MODE2_MSG2_BASE_LEN = 32 + MODE2_TOTAL_CT + 32;        // 36,181 B
+const MODE2_TAG_SAUTH_INVITE = 0x15;
+const MODE2_SAUTH_INVITE_BYTES = 1 + 16 + 16 + 16 + 32;      // 81 B
+
+function mode2IsAllZero(b) {
+  if (!(b instanceof Uint8Array) || b.length === 0) return true;
+  let acc = 0; for (let i = 0; i < b.length; i++) acc |= b[i]; return acc === 0;
+}
+function mode2CheckUUIDBytes(u, label = "uuid") {
+  if (!(u instanceof Uint8Array) || u.length !== 16 || mode2IsAllZero(u))
+    throw new Error(`mode2 invalid 128-bit ${label}`);
+}
+function mode2ParseUUIDHex(s, label = "uuid") {
+  if (typeof s !== "string" || !/^[0-9a-f]{32}$/.test(s)) throw new Error(`mode2 invalid ${label} hex`);
+  const out = hexBytes(s);
+  if (mode2IsAllZero(out)) throw new Error(`mode2 all-zero ${label}`);
+  return out;
+}
+function mode2NewUUID() {
+  for (let i = 0; i < 4; i++) {
+    const u = crypto.getRandomValues(new Uint8Array(16));
+    if (!mode2IsAllZero(u)) return u;
+  }
+  throw new Error("mode2 CSPRNG returned all-zero UUID");
+}
+// DS-6: Mode 2 Profile 2C invite (tag 0x15) — strictly disjoint from Mode 1 tags 0x11/0x12/0x13.
+function isMode2SAuthInvitePayload(payload) {
+  try {
+    const s = String(payload || "").trim().replace(/^[^#]*#/, "");
+    const raw = unb64u(s);
+    return raw.length === MODE2_SAUTH_INVITE_BYTES && raw[0] === MODE2_TAG_SAUTH_INVITE;
+  } catch { return false; }
+}
+function packMode2SAuthInvite({ projectID, inviteUUID, ownerUUID, sAuth }) {
+  const proj = hexBytes(projectID);
+  const inv = inviteUUID instanceof Uint8Array ? inviteUUID : mode2ParseUUIDHex(inviteUUID, "invite_uuid");
+  const own = ownerUUID instanceof Uint8Array ? ownerUUID : mode2ParseUUIDHex(ownerUUID, "owner_uuid");
+  mode2CheckUUIDBytes(inv, "invite_uuid");
+  mode2CheckUUIDBytes(own, "owner_uuid");
+  if (!(sAuth instanceof Uint8Array) || sAuth.length !== 32 || mode2IsAllZero(sAuth))
+    throw new Error("mode2 2C S_auth must be non-zero 32 bytes");
+  const raw = concat(Uint8Array.of(MODE2_TAG_SAUTH_INVITE), proj, inv, own, sAuth);
+  try { return b64u(raw); } finally { zeroBytes(raw); }
+}
+function parseMode2SAuthInvite(payload) {
+  const s = String(payload || "").trim().replace(/^[^#]*#/, "");
+  const raw = unb64u(s);
+  try {
+    if (raw.length !== MODE2_SAUTH_INVITE_BYTES || raw[0] !== MODE2_TAG_SAUTH_INVITE)
+      throw new Error("not a Mode 2 Profile 2C invite (tag 0x15)");
+    const projectID = hex(raw.slice(1, 17));
+    const inviteUUID = raw.slice(17, 33);
+    const ownerUUID = raw.slice(33, 49);
+    const sAuth = raw.slice(49, 81);
+    mode2CheckUUIDBytes(inviteUUID, "invite_uuid");
+    mode2CheckUUIDBytes(ownerUUID, "owner_uuid");
+    if (mode2IsAllZero(sAuth)) throw new Error("mode2 2C S_auth must be non-zero");
+    return { tag: MODE2_TAG_SAUTH_INVITE, projectID, inviteUUID, ownerUUID, sAuth };
+  } finally { zeroBytes(raw); }
+}
+// DS-5: Local-record Mode 2 channel_id (107 ASCII bytes, matches Go BuildMode2ChannelID).
+function mode2BuildChannelID(ownerUUID, peerUUID, slotOrInviteUUID) {
+  const o = ownerUUID instanceof Uint8Array ? (mode2CheckUUIDBytes(ownerUUID, "owner_uuid"), hex(ownerUUID)) : hex(mode2ParseUUIDHex(ownerUUID, "owner_uuid"));
+  const p = peerUUID instanceof Uint8Array ? (mode2CheckUUIDBytes(peerUUID, "peer_uuid"), hex(peerUUID)) : hex(mode2ParseUUIDHex(peerUUID, "peer_uuid"));
+  const sl = slotOrInviteUUID instanceof Uint8Array ? (mode2CheckUUIDBytes(slotOrInviteUUID, "slot_uuid"), hex(slotOrInviteUUID)) : hex(mode2ParseUUIDHex(slotOrInviteUUID, "slot_uuid"));
+  if (o === p) throw new Error("mode2 self-reflection rejected (uuid_I == uuid_R)");
+  return `bb-m2-v1:${o}:${p}:${sl}`;
+}
+// DS-5 + DS-9(a): Role-ordered Profile 2A auth_ctx binding (uuid_I, uuid_R) + optional pinned pubkeys.
+function mode2BuildAuthCtx2A(peerUUID, ownerUUID, extraPinnedPubKeys = []) {
+  const p = peerUUID instanceof Uint8Array ? peerUUID : mode2ParseUUIDHex(peerUUID, "peer_uuid");
+  const o = ownerUUID instanceof Uint8Array ? ownerUUID : mode2ParseUUIDHex(ownerUUID, "owner_uuid");
+  mode2CheckUUIDBytes(p, "peer_uuid");
+  mode2CheckUUIDBytes(o, "owner_uuid");
+  if (ctEqual(p, o)) throw new Error("mode2 self-reflection rejected (uuid_I == uuid_R)");
+  const parts = [enc.encode("bb-m2-2a-v1"), p, o];
+  let total = 11 + 32;
+  for (const pk of extraPinnedPubKeys) {
+    if (!(pk instanceof Uint8Array) || pk.length === 0 || pk.length > 0xffff) throw new Error("invalid pinned pubkey");
+    parts.push(be16(pk.length), pk);
+    total += 2 + pk.length;
+  }
+  if (total > 65535) throw new Error("mode2 auth_ctx exceeds 65535 bytes");
+  return concat(...parts);
+}
+// DS-2(a): Paired/2B fresh HMAC-SHA-256 gate token (matches Go DeriveMode2GateKey & ComputeMode2GateToken).
+async function mode2DeriveGateKey(secret, ownerUUID, peerUUID) {
+  if (!(secret instanceof Uint8Array) || secret.length !== 32 || mode2IsAllZero(secret))
+    throw new Error("mode2 gate secret must be non-zero 32 bytes");
+  const o = ownerUUID instanceof Uint8Array ? ownerUUID : mode2ParseUUIDHex(ownerUUID, "owner_uuid");
+  const p = peerUUID instanceof Uint8Array ? peerUUID : mode2ParseUUIDHex(peerUUID, "peer_uuid");
+  mode2CheckUUIDBytes(o, "owner_uuid");
+  mode2CheckUUIDBytes(p, "peer_uuid");
+  return hkdfSha256(secret, enc.encode("bb-m2-gate-key"), concat(o, p), 32);
+}
+async function mode2ComputeGateToken(kGate, role, uuidI, uuidR, unixMinute, nonce16) {
+  if (role !== "initiator" && role !== "responder") throw new Error("invalid mode2 gate role");
+  if (!(kGate instanceof Uint8Array) || kGate.length !== 32) throw new Error("invalid K_gate");
+  if (!(nonce16 instanceof Uint8Array) || nonce16.length !== 16) throw new Error("invalid gate nonce");
+  const i = uuidI instanceof Uint8Array ? uuidI : mode2ParseUUIDHex(uuidI, "uuid_I");
+  const r = uuidR instanceof Uint8Array ? uuidR : mode2ParseUUIDHex(uuidR, "uuid_R");
+  const msg = concat(enc.encode("bb-m2-gate-v1"), enc.encode(role), i, r, be64(unixMinute), nonce16);
+  return hmacSha256(kGate, msg);
+}
+async function mode2BuildHelloGateToken(secret, role, ownerUUID, peerUUID, uuidI, uuidR, nowMs = Date.now(), nonce16 = null) {
+  const o = ownerUUID instanceof Uint8Array ? ownerUUID : mode2ParseUUIDHex(ownerUUID, "owner_uuid");
+  const p = peerUUID instanceof Uint8Array ? peerUUID : mode2ParseUUIDHex(peerUUID, "peer_uuid");
+  const i = uuidI instanceof Uint8Array ? uuidI : mode2ParseUUIDHex(uuidI, "uuid_I");
+  const r = uuidR instanceof Uint8Array ? uuidR : mode2ParseUUIDHex(uuidR, "uuid_R");
+  if (ctEqual(i, r)) throw new Error("mode2 self-reflection rejected");
+  const kGate = await mode2DeriveGateKey(secret, o, p);
+  try {
+    const nonce = nonce16 || crypto.getRandomValues(new Uint8Array(16));
+    const minute = Math.floor(nowMs / 60000);
+    const tok = await mode2ComputeGateToken(kGate, role, i, r, minute, nonce);
+    return { peer_uuid: hex(i), owner_uuid: hex(r), role, minute, nonce: hex(nonce), token: hex(tok) };
+  } finally { zeroBytes(kGate); }
+}
+// DS-8: Rotating per-epoch pair address (matches Go DeriveMode2PairAddr).
+async function mode2DerivePairAddr(ck, epoch) {
+  if (!(ck instanceof Uint8Array) || ck.length !== 32 || mode2IsAllZero(ck))
+    throw new Error("mode2 pair addr requires non-zero 32-byte CK");
+  return hkdfSha256(ck, enc.encode("bb-m2-addr"), be64(epoch), 16);
+}
+// Mode 2 16 KiB chunked WebRTC framing & 128 KiB pre-allocation-checked reassembler (matches Go mode2_framing.go).
+function mode2EncodeWebRTCChunks(payload) {
+  if (!(payload instanceof Uint8Array) || payload.length === 0) throw new Error("mode2 frame empty");
+  if (payload.length > MODE2_MAX_BOOTSTRAP_BYTES) throw new Error("mode2 frame exceeds 128 KiB ceiling");
+  const framed = concat(be32(payload.length), payload);
+  const chunks = [];
+  for (let off = 0; off < framed.length; off += MODE2_CHUNK_BYTES) {
+    chunks.push(framed.slice(off, Math.min(off + MODE2_CHUNK_BYTES, framed.length)));
+  }
+  return chunks;
+}
+class Mode2BootstrapReassembler {
+  constructor(maxLen = MODE2_MAX_BOOTSTRAP_BYTES) {
+    this.maxLen = maxLen;
+    this.header = new Uint8Array(4);
+    this.headerPos = 0;
+    this.declaredLen = 0;
+    this.buf = null;
+    this.bufPos = 0;
+    this.complete = false;
+    this.poisoned = false;
+  }
+  _poison(msg) {
+    this.poisoned = true;
+    if (this.buf) { zeroBytes(this.buf); this.buf = null; }
+    throw new Error(msg);
+  }
+  pushChunk(chunk) {
+    if (this.poisoned) throw new Error("mode2 reassembler poisoned");
+    if (!(chunk instanceof Uint8Array) || chunk.length === 0) this._poison("mode2 chunk empty");
+    if (chunk.length > MODE2_CHUNK_BYTES) this._poison("mode2 chunk exceeds 16 KiB");
+    if (this.complete) this._poison("mode2 post-complete chunk rejected");
+    let off = 0;
+    if (this.headerPos < 4) {
+      const need = Math.min(4 - this.headerPos, chunk.length);
+      this.header.set(chunk.subarray(0, need), this.headerPos);
+      this.headerPos += need;
+      off += need;
+      if (this.headerPos === 4) {
+        // Unsigned uint32 check BEFORE allocating buffer (guards against 0x80000001 / oversized headers).
+        const declared = new DataView(this.header.buffer, this.header.byteOffset, 4).getUint32(0, false);
+        if (declared === 0) this._poison("mode2 frame empty (declared length 0)");
+        if (declared > this.maxLen) this._poison(`mode2 frame exceeds max ${this.maxLen} bytes`);
+        this.declaredLen = declared;
+        this.buf = new Uint8Array(declared);
+        this.bufPos = 0;
+      }
+    }
+    if (off < chunk.length) {
+      const rem = chunk.length - off;
+      if (this.bufPos + rem > this.declaredLen) this._poison("mode2 trailing bytes beyond declared length");
+      this.buf.set(chunk.subarray(off), this.bufPos);
+      this.bufPos += rem;
+    }
+    if (this.headerPos === 4 && this.bufPos === this.declaredLen) {
+      this.complete = true;
+      const out = this.buf;
+      this.buf = null;
+      return out;
+    }
+    return null;
+  }
+  reset() {
+    if (this.poisoned) throw new Error("mode2 reassembler poisoned");
+    this.header.fill(0);
+    this.headerPos = 0;
+    this.declaredLen = 0;
+    if (this.buf) { zeroBytes(this.buf); this.buf = null; }
+    this.bufPos = 0;
+    this.complete = false;
+  }
+  finish() {
+    if (this.poisoned) throw new Error("mode2 reassembler poisoned");
+    if (this.headerPos > 0 && !this.complete) this._poison("mode2 truncated frame");
+  }
+}
+function mode2EncodeMsg1(suiteID, authID, initToken, ek1, ek2) {
+  if (suiteID !== 0x03 && suiteID !== 0x04) throw new Error("mode2 unsupported suite id");
+  if (authID !== 0x01 && authID !== 0x02 && authID !== 0x03) throw new Error("mode2 unsupported auth_mode id");
+  if (!(initToken instanceof Uint8Array) || initToken.length !== 32) throw new Error("mode2 invalid init_token");
+  if (!(ek1 instanceof Uint8Array) || ek1.length !== MODE2_FRODO1344_EK) throw new Error("mode2 invalid ek1 length");
+  if (!(ek2 instanceof Uint8Array) || ek2.length !== MODE2_HQC5_EK) throw new Error("mode2 invalid ek2 length");
+  return concat(Uint8Array.of(0x04, suiteID), initToken, Uint8Array.of(authID), ek1, ek2);
+}
+function mode2DecodeMsg2(suiteID, raw) {
+  if (suiteID !== 0x03 && suiteID !== 0x04) throw new Error("mode2 unsupported suite id");
+  if (!(raw instanceof Uint8Array) || raw.length !== MODE2_MSG2_BASE_LEN)
+    throw new Error(`mode2 Msg2 length ${raw?.length} != ${MODE2_MSG2_BASE_LEN}`);
+  let off = 0;
+  const nonceR = raw.slice(off, off + 32); off += 32;
+  const ct1 = raw.slice(off, off + MODE2_FRODO1344_CT); off += MODE2_FRODO1344_CT;
+  const ct2 = raw.slice(off, off + MODE2_HQC5_CT); off += MODE2_HQC5_CT;
+  const tagR = raw.slice(off, off + 32);
+  return { nonceR, ct1, ct2, tagR };
+}
+function mode2EncodeMsg3Profile2A(nonceI, tagI) {
+  if (!(nonceI instanceof Uint8Array) || nonceI.length !== 32 || !(tagI instanceof Uint8Array) || tagI.length !== 32)
+    throw new Error("mode2 invalid Msg3(2A) inputs");
+  return concat(nonceI, tagI);
+}
+function mode2EncodeMsg3Profile2C(tagI) {
+  if (!(tagI instanceof Uint8Array) || tagI.length !== 32) throw new Error("mode2 invalid Msg3(2C) tag_I");
+  return tagI.slice();
+}
+// DS-5 & DS-9(b): Per-session BB-SAS-v4 presentation distinct from static SafetyCodeV2.
+function formatMode2SASBanner(sas12, slotLabel) {
+  const safeLabel = String(slotLabel || "peer").trim() || "peer";
+  return {
+    heading: `Pairing as: ${safeLabel}`,
+    code: String(sas12 || ""),
+    note: "One-time session code (BB-SAS-v4) — compare out-of-band (in person or on an independent call), not over this board.",
+    perSession: true,
+  };
+}
+// Lazy pq-kem.wasm loader: NEVER invoked by Mode 1. Verifies pinned SHA-256 BEFORE WebAssembly.compile,
+// enforces 0 imports and abi_version() === 3, and instantiates a fresh WebAssembly.Instance per handshake (GD-2).
+class Mode2WasmLoader {
+  constructor({ url = MODE2_WASM_URL, expectedSha256 = MODE2_WASM_SHA256, fetchFn = null } = {}) {
+    this.url = url;
+    this.expectedSha256 = String(expectedSha256 || "").toLowerCase();
+    this.fetchFn = fetchFn;
+    this._compiledModule = null;
+    this._loadingPromise = null;
+  }
+  get loaded() { return this._compiledModule !== null; }
+  async loadModule() {
+    if (this._compiledModule) return this._compiledModule;
+    if (this._loadingPromise) return this._loadingPromise;
+    this._loadingPromise = (async () => {
+      const f = this.fetchFn || (typeof fetch === "function" ? fetch : null);
+      if (!f) throw new Error("mode2-wasm-fetch-unavailable");
+      const resp = await f(this.url);
+      if (!resp || !resp.ok) throw new Error(`mode2-wasm-fetch-failed:${resp?.status ?? "unknown"}`);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const digestHex = hex(await sha256(bytes));
+      if (!ctEqual(enc.encode(digestHex), enc.encode(this.expectedSha256))) {
+        throw new Error(`mode2-wasm-hash-mismatch: got ${digestHex}, expected ${this.expectedSha256}`);
+      }
+      const mod = await WebAssembly.compile(bytes);
+      const imports = WebAssembly.Module.imports(mod);
+      if (!Array.isArray(imports) || imports.length !== 0) {
+        throw new Error(`mode2-wasm-imports-forbidden: expected 0 imports, got ${imports.length}`);
+      }
+      this._compiledModule = mod;
+      return mod;
+    })().catch(e => {
+      this._loadingPromise = null;
+      throw e;
+    });
+    return this._loadingPromise;
+  }
+  // GD-2: Always instantiate a fresh single-use WebAssembly.Instance per handshake!
+  async newInstance() {
+    const mod = await this.loadModule();
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports || {};
+    if (typeof ex.abi_version !== "function" || (ex.abi_version() >>> 0) !== MODE2_WASM_ABI_VERSION) {
+      try { if (typeof ex.kem_wipe === "function") ex.kem_wipe(); } catch {}
+      throw new Error(`mode2-wasm-abi-mismatch: expected ${MODE2_WASM_ABI_VERSION}, got ${typeof ex.abi_version === "function" ? ex.abi_version() : "missing"}`);
+    }
+    return inst;
+  }
+}
+const mode2WasmLoader = new Mode2WasmLoader();
+
+// Fresh single-use Mode 2 initiator session over one pq-kem.wasm ABI v3 instance (Profiles 2A & 2C).
+class Mode2InitiatorSession {
+  constructor(inst, { suiteName, authMode, channelID, authCtxOrSAuth, slotLabel = "", sasTimeoutMs = MODE2_SAS_TIMEOUT_MS }) {
+    const suiteID = MODE2_SUITE_IDS[suiteName];
+    const authID = MODE2_AUTH_IDS[authMode];
+    if (!suiteID) throw new Error(`mode2 unsupported suite ${suiteName}`);
+    if (authID !== 0x01 && authID !== 0x03) throw new Error(`mode2 loader supports Profile 2A/2C, got ${authMode}`);
+    this.inst = inst;
+    this.ex = inst.exports;
+    this.suiteName = suiteName;
+    this.suiteID = suiteID;
+    this.authMode = authMode;
+    this.authID = authID;
+    this.channelIDBytes = enc.encode(channelID);
+    this.authCtxOrSAuth = authCtxOrSAuth instanceof Uint8Array ? authCtxOrSAuth.slice() : new Uint8Array(0);
+    this.slotLabel = slotLabel;
+    this.sasTimeoutMs = Math.min(Math.max(1, sasTimeoutMs | 0), 600000);
+    this.nonceI = null;
+    this.pendingSAS = null;
+    this._sasTimer = null;
+    this.wiped = false;
+  }
+  _mem() { return new Uint8Array(this.ex.memory.buffer); }
+  _writeIn(bytes) {
+    const cap = this.ex.in_buf_cap() >>> 0;
+    if (bytes.length > cap) throw new Error("mode2 wasm IN_BUF overflow");
+    const ptr = this.ex.in_buf_ptr() >>> 0;
+    this._mem().set(bytes, ptr);
+  }
+  _readOut(len) {
+    const ptr = this.ex.out_buf_ptr() >>> 0;
+    return this._mem().slice(ptr, ptr + len);
+  }
+  wipe() {
+    if (this._sasTimer) { clearTimeout(this._sasTimer); this._sasTimer = null; }
+    if (this.nonceI) { zeroBytes(this.nonceI); this.nonceI = null; }
+    if (this.authCtxOrSAuth) { zeroBytes(this.authCtxOrSAuth); }
+    this.pendingSAS = null;
+    if (!this.wiped) {
+      this.wiped = true;
+      try { if (typeof this.ex.out_buf_clear === "function") this.ex.out_buf_clear(); } catch {}
+      try { if (typeof this.ex.kem_wipe === "function") this.ex.kem_wipe(); } catch {}
+    }
+  }
+  startMsg1(seed64 = null, nonceI32 = null) {
+    if (this.wiped) throw new Error("mode2 session wiped");
+    const seed = seed64 ? seed64.slice() : crypto.getRandomValues(new Uint8Array(64));
+    const nonceI = nonceI32 ? nonceI32.slice() : crypto.getRandomValues(new Uint8Array(32));
+    try {
+      if (seed.length !== 64 || mode2IsAllZero(seed)) throw new Error("mode2 invalid 64-byte keygen seed");
+      if (nonceI.length !== 32 || mode2IsAllZero(nonceI)) throw new Error("mode2 invalid 32-byte nonce_I");
+      this._writeIn(seed);
+      const ekLen = this.ex.kem_keygen(this.suiteID, 64);
+      if (ekLen !== MODE2_TOTAL_EK) throw new Error(`mode2 kem_keygen failed: rc=${ekLen} err=${this.ex.last_err_code?.()}`);
+      const ekBoth = this._readOut(ekLen);
+      if (typeof this.ex.out_buf_clear === "function") this.ex.out_buf_clear();
+      const ek1 = ekBoth.subarray(0, MODE2_FRODO1344_EK);
+      const ek2 = ekBoth.subarray(MODE2_FRODO1344_EK);
+      let initToken = nonceI;
+      if (this.authID === 0x01) {
+        this._writeIn(nonceI);
+        const cLen = this.ex.fhqc2_commit_nonce(32);
+        if (cLen !== 32) throw new Error(`mode2 fhqc2_commit_nonce failed: rc=${cLen}`);
+        initToken = this._readOut(32);
+        if (typeof this.ex.out_buf_clear === "function") this.ex.out_buf_clear();
+      }
+      this.nonceI = nonceI;
+      const msg1 = mode2EncodeMsg1(this.suiteID, this.authID, initToken, ek1, ek2);
+      return { msg1, chunks: mode2EncodeWebRTCChunks(msg1) };
+    } catch (e) {
+      zeroBytes(nonceI);
+      this.wipe();
+      throw e;
+    } finally {
+      zeroBytes(seed);
+    }
+  }
+  handleMsg2(msg2Raw, onTimeout = null) {
+    if (this.wiped || !this.nonceI) { this.wipe(); throw new Error("mode2 session not awaiting Msg2"); }
+    try {
+      const { nonceR, ct1, ct2, tagR } = mode2DecodeMsg2(this.suiteID, msg2Raw);
+      const input = concat(
+        be16(this.channelIDBytes.length), this.channelIDBytes,
+        be16(this.authCtxOrSAuth.length), this.authCtxOrSAuth,
+        this.nonceI, nonceR, ct1, ct2, tagR,
+      );
+      try {
+        this._writeIn(input);
+        const outLen = this.ex.fhqc2_initiator_decap_and_derive(this.suiteID, this.authID, input.length);
+        if (outLen < 0) throw new Error(`mode2 decap/verify failed: rc=${outLen} err=${this.ex.last_err_code?.()}`);
+        const out = this._readOut(outLen);
+        if (typeof this.ex.out_buf_clear === "function") this.ex.out_buf_clear();
+        if (this.authID === 0x01) {
+          // Profile 2A: tag_I(32) || session_id(32) || th_full(64) || sas_12(14) = 142 B.
+          // PRK stays strictly inside WASM until confirmSAS() calls fhqc2_finalize_2a()!
+          if (out.length !== 142) throw new Error(`mode2 unexpected 2A output len ${out.length}`);
+          const tagI = out.slice(0, 32);
+          const sessionID = out.slice(32, 64);
+          const thFull = out.slice(64, 128);
+          const sas12 = dec.decode(out.slice(128, 142));
+          const msg3 = mode2EncodeMsg3Profile2A(this.nonceI, tagI);
+          zeroBytes(this.nonceI); this.nonceI = null;
+          this.pendingSAS = { sas12, sessionID, thFull };
+          this._sasTimer = setTimeout(() => {
+            this.wipe();
+            if (typeof onTimeout === "function") onTimeout();
+          }, this.sasTimeoutMs);
+          return {
+            msg3,
+            chunks: mode2EncodeWebRTCChunks(msg3),
+            sas12,
+            sessionID,
+            thFull,
+            banner: formatMode2SASBanner(sas12, this.slotLabel),
+          };
+        }
+        // Profile 2C: tag_I(32) || session_id(32) || th(64) || ck0(32) = 160 B.
+        if (out.length !== 160) throw new Error(`mode2 unexpected 2C output len ${out.length}`);
+        const tagI = out.slice(0, 32);
+        const sessionID = out.slice(32, 64);
+        const th = out.slice(64, 128);
+        const ck0 = out.slice(128, 160);
+        const msg3 = mode2EncodeMsg3Profile2C(tagI);
+        zeroBytes(out);
+        this.wipe();
+        return { msg3, chunks: mode2EncodeWebRTCChunks(msg3), sessionID, th, ck0 };
+      } finally {
+        zeroBytes(input);
+      }
+    } catch (e) {
+      this.wipe();
+      throw e;
+    }
+  }
+  // GD-2 / R-01: Verify BOTH expectedSAS12 and expectedSessionID before releasing CK_0;
+  // unconditionally call kem_wipe() strictly AFTER fhqc2_finalize_2a() (or on mismatch).
+  confirmSAS(expectedSAS12, expectedSessionID) {
+    if (this.wiped || !this.pendingSAS) { this.wipe(); throw new Error("mode2 SAS gate closed"); }
+    try {
+      const sasMatch = typeof expectedSAS12 === "string" &&
+        ctEqual(enc.encode(expectedSAS12), enc.encode(this.pendingSAS.sas12));
+      const sidMatch = expectedSessionID instanceof Uint8Array &&
+        ctEqual(expectedSessionID, this.pendingSAS.sessionID);
+      if (!sasMatch || !sidMatch) throw new Error("mode2 SAS confirmation mismatch");
+      const outLen = this.ex.fhqc2_finalize_2a();
+      if (outLen !== 128) throw new Error(`mode2 fhqc2_finalize_2a failed: rc=${outLen}`);
+      const out = this._readOut(128);
+      const sessionID = out.slice(0, 32);
+      const thFull = out.slice(32, 96);
+      const ck0 = out.slice(96, 128);
+      zeroBytes(out);
+      return { sessionID, thFull, ck0 };
+    } finally {
+      this.wipe();
+    }
+  }
+  rejectSAS() { this.wipe(); }
 }
 
 // v4 sealed invite (K_invite_seal derived from 32-byte S) & 32-byte vouch QR (0x14)
@@ -1243,15 +1747,23 @@ function openDB() {
   });
   return dbp;
 }
+function openIdbTx(db, store, mode) {
+  // BB-11: request durability:"strict" on readwrite transactions touching psks or pins,
+  // with safe feature-detection fallback for older browsers.
+  if (mode === "readwrite" && (store === "psks" || store === "pins")) {
+    try { return db.transaction(store, mode, { durability: "strict" }); } catch {}
+  }
+  return db.transaction(store, mode);
+}
 function idb(store, mode, f) {
   return openDB().then(db => new Promise((ok, no) => {
-    const t = db.transaction(store, mode), r = f(t.objectStore(store));
+    const t = openIdbTx(db, store, mode), r = f(t.objectStore(store));
     t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => no(t.error || new Error("idb-abort"));
   }));
 }
 function idbTx(store, mode, f) {
   return openDB().then(db => new Promise((ok, no) => {
-    const t = db.transaction(store, mode);
+    const t = openIdbTx(db, store, mode);
     let result;
     t.oncomplete = () => ok(result);
     t.onerror = () => no(t.error || new Error("idb-error"));
@@ -2945,7 +3457,9 @@ class Channel {
     if (this.said) return;
     this.said = true;
     if (this.isV4) {
-      this.sendControl({ t: "hello", v: V4_VERSION, nonce: this.nonce, pq_mode: this.pqMode, pq_suite: this.pqSuite, epoch: this.pskEpoch }, { plain: true });
+      const h = { t: "hello", v: V4_VERSION, nonce: this.nonce, pq_mode: this.pqMode, pq_suite: this.pqSuite, epoch: this.pskEpoch };
+      if (this.authMode) h.auth_mode = this.authMode;
+      this.sendControl(h, { plain: true });
     } else {
       this.sendControl({ t: "hello", v: 3, nonce: this.nonce }, { plain: true });
     }
@@ -3043,9 +3557,11 @@ class Channel {
         this.sendControl({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
           sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, own, peer, f.nonce)) }, { plain: true });
       } else {
-        // Unified FSR-v4 Mode 1 hello validation (Seam 1, fail closed).
+        // Unified FSR-v4 hello validation (Seam 1 + DS-6 fail-closed mode/suite/auth_mode pinning).
         if (typeof f.v !== "number" || f.v < V4_VERSION || !f.pq_mode) return this.end("pq-downgrade", true);
         if (!v4ValidateHello(f.v, f.pq_mode, f.pq_suite, f.auth_mode)) return this.end("unsupported-pq", true);
+        if (f.pq_mode !== this.pqMode || f.pq_suite !== this.pqSuite || (this.authMode && f.auth_mode !== this.authMode))
+          return this.end("pq-downgrade", true);
         if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
         if (!Number.isSafeInteger(f.epoch) || f.epoch < 0) return this.end("bad-frame", true);
         if (f.epoch > this.pskEpoch) {

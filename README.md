@@ -45,6 +45,22 @@ owner QR invites (`82/98/114 B` for `128f`/`192s`/`256s`), `0x14` PQ vouch QRs
 + `SLH-DSA-SHA2` protects PSK-established transport and authentication without ECC/RSA;
 it does not protect a compromised browser, publishing origin, or endpoint.
 
+**v0.2.0 Mode 2 remote KEM (`pq-kem.wasm`, optional lazy-loaded):** Mode 1 (`pq_mode = "psk"`)
+remains 100% zero-dependency WebCrypto JS and **never** fetches, compiles, or instantiates
+`pq-kem.wasm`. When Mode 2 (`pq_mode = "kem"`, e.g. a `0x15` Profile 2C `S_auth` invite or
+Profile 2A `BB-SAS-v4` remote pairing) is explicitly triggered, `loader.js` lazily fetches
+`pq-kem.wasm`, verifies its SHA-256 digest via WebCrypto **before** `WebAssembly.compile`,
+enforces `WebAssembly.Module.imports(mod).length === 0` and `abi_version() === 3`, creates a
+fresh single-use `WebAssembly.Instance` per handshake, and unconditionally calls `kem_wipe()`
+on completion, rejection, timeout, or error (strictly after `fhqc2_finalize_2a()` for 2A).
+
+Reproducible Gandalf `ba5f88d` dual-suite `pq-kem.wasm` build (`FrodoKEM-1344-AES/SHAKE + HQC-5`, ABI v3):
+```sh
+cd ~/projects/gandalf && ./scripts/build_wasm.sh <dest>/pq-kem.wasm
+```
+Expected SHA-256: `1559dcae872bbd5e5c4ea45a4755576cba61fc1b2bd11a3e35ea28c09ab09dd0`.
+Run the Mode 2 unit test suite with `node --test test/mode2.test.mjs` (set `PQ_KEM_WASM_PATH=/path/to/pq-kem.wasm` on a build host to also smoke-test the live artifact). IndexedDB `readwrite` transactions writing `psks` or `pins` request `{ durability: "strict" }` with automatic fallback for older browsers.
+
 ## What you see
 
 Signed out, just the welcome: a name, and **Make my code**, calm in the middle. Signed in, the page has the bashboard's
