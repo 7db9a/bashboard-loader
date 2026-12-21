@@ -1,4 +1,4 @@
-# Bashboard loader — 3.3.0
+# Bashboard loader — 3.4.0
 
 The page a guest opens to see a board someone shares with them:
 **https://loader.bashboard.org**. You make a code, send it to the person who wants to
@@ -11,7 +11,7 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.3.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
+Version 3.4.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
 other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
 
 | File | What it is |
@@ -200,15 +200,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `4f5526a33a2326751fa59a28830bf9aa4923dc6f47927bc7ed2ce493604dbd5d` |
-| `loader.js` | `b1f676ed95f8aa63e7c7c3f634c11f39dbca64cb7de3e3688e92403f32677b46` |
-| `loader.css` | `48c340dcfeb0a1c6ed06167ab718cb72a8ea3e15f020318165967cba168a82d9` |
+| `index.html` | `15888008d0ed0c9ed10a5376880ea09cdd76eb81a4e2bd49cd8f33ffe6f2ffb9` |
+| `loader.js` | `76ed9b3bee90c3f3d5add62b44aebdca5935d34161666836b4c2f54d81d3d7e7` |
+| `loader.css` | `48491e356ef2d66a75250b38d1a6cd81064b616c909489ca9213b149669237e3` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `dc66ca084f11458ca480f5fc5e9a02249a09be88b826b3605e641a04147c8e7c` |
+| `sw.js` | `25fd4ceb7b3d8bdbcb5c39233d374ffe752c8e5d59bd6b2bb0cd5057a3d5a983` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `1a6c9fecf7df58275fd486934cb12f56884ab1a04e2ccedee08a45214db2bb7b` |
+| `test/test.js` | `d134aaaf30175734c68888b7f21c9c636773cc292625658be798a50f096bd451` |
 <!-- /hashes -->
 
 ## The board's frame
