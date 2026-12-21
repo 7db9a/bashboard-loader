@@ -38,6 +38,15 @@ function loadLoaderContext({ fetchFn = null, idbOpen = null } = {}) {
   };
   vm.createContext(ctx);
   vm.runInContext(loaderSrc + `\n;globalThis.__m2 = {
+    Channel, routeFragment, bindMessage, accountID, sign, verifyOwner, validV4Control, v4DeriveNextEpochCK,
+    setTestState(dev, db, routes) {
+      device = dev; dbp = Promise.resolve(db);
+      rv = async (method, path) => {
+        if (method !== "GET" || path !== "/v2/invites") throw new Error("unexpected rendezvous request");
+        return { received: routes };
+      };
+      startMode2Board = (invite, config) => ({ invite, config });
+    },
     enc, dec, hex, b64, unb64, b64u, unb64u, sha256,
     parseFragmentInvite, v4ValidateHello, v4ValidateCipherSuite, v4ChannelID, v4DeriveCK0,
     v4TranscriptHash, V4ChannelCipher,
@@ -500,4 +509,241 @@ test("DS-6 tag 0x15 vs 0x12 isolation, DS-2(a)/DS-8 KAT parity with Go, BB-8 fie
   };
   L.openIdbTx(legacyDB, "psks", "readwrite");
   assert.equal(fallbackCalled, true);
+});
+
+// Exercise Channel itself against a framed responder, using real WebCrypto
+// identities and traffic keys. Only the KEM and IDB backend are test doubles.
+async function channelFixture() {
+  const { L, getFetchCalls } = loadLoaderContext();
+  const data = { psks: new Map(), pins: new Map() }, writes = [], routes = [];
+  const db = {
+    transaction(names, mode, opts) {
+      if (mode === "readwrite") writes.push([names, opts?.durability]);
+      const tx = {
+        abort() { this.aborted = true; this.onabort(); },
+        objectStore(name) {
+          return {
+            get(id) {
+              const r = { result: structuredClone(data[name].get(id)) };
+              queueMicrotask(() => r.onsuccess?.());
+              return r;
+            },
+            put(v, k) { data[name].set(k, structuredClone(v)); },
+          };
+        },
+      };
+      queueMicrotask(() => queueMicrotask(() => { if (!tx.aborted) tx.oncomplete(); }));
+      return tx;
+    },
+  };
+  async function identity() {
+    const kp = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const key = L.b64(new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey)));
+    return { id: await L.accountID("ed25519", key), key, alg: "ed25519", priv: kp.privateKey, label: "Test" };
+  }
+  const owner = await identity(), dev = await identity();
+  L.setTestState(dev, db, routes);
+  const ownerID = owner.id, projectID = "a".repeat(32), cid = L.v4ChannelID(ownerID, dev.id);
+  const board = { ownerID, projectID, owner: "machine", gone() {}, update() {} };
+  const ofp = "sha-256 " + "AA:".repeat(31) + "AA", gfp = ofp.replaceAll("AA", "BB");
+  const on = L.b64(new Uint8Array(32).fill(1)), gn = L.b64(new Uint8Array(32).fill(2));
+  const suite = "fhqc5-aes-v1";
+  const packed = L.packMode2SAuthInvite({ projectID, ownerUUID: new Uint8Array(16).fill(3),
+    inviteUUID: new Uint8Array(16).fill(4), sAuth: new Uint8Array(32).fill(5) });
+  const fragment = L.parseFragmentInvite("#" + packed);
+  const mock = buildMockAbiWasm();
+  let loads = 0;
+  L.mode2WasmLoader.newInstance = async () => {
+    loads++;
+    return (await WebAssembly.instantiate(mock.bytes)).instance;
+  };
+  async function dial(config) {
+    const ch = new L.Channel(board), sent = [];
+    ch.later = fn => { ch.chain = ch.chain.then(fn); };
+    ch.pc = { currentLocalDescription: { sdp: "a=fingerprint:" + gfp },
+      currentRemoteDescription: { sdp: "a=fingerprint:" + ofp }, close() {} };
+    ch.dc = { readyState: "open", bufferedAmount: 0, send(b) { sent.push(b); } };
+    ch.nonce = gn;
+    await ch.prepareSecurity(config);
+    ch.hello();
+    return { ch, sent, hello: JSON.parse(sent.shift()) };
+  }
+  const reply = (ch, overrides = {}) => ch.frame(JSON.stringify({ t: "hello", v: 4, nonce: on,
+    pq_mode: "kem", pq_suite: suite, auth_mode: ch.authMode, epoch: ch.pskEpoch, ...overrides }));
+  async function msg2(ch) {
+    for (const chunk of L.mode2EncodeWebRTCChunks(new Uint8Array(L.MODE2_MSG2_BASE_LEN).fill(9)))
+      await ch.frame(chunk.buffer);
+  }
+  async function ownerBind(ck, epoch, valid = true) {
+    const cipher = await L.V4ChannelCipher.create("owner", cid, projectID, ofp, gfp, on, gn, "kem", suite, epoch, ck);
+    const sig = await L.sign(owner, L.bindMessage("owner", ownerID, dev.id, projectID, ofp, gfp, valid ? gn : on));
+    const wire = await cipher.send.seal(0, L.enc.encode(JSON.stringify({ t: "bind", key: owner.key, sig })));
+    return { cipher, wire };
+  }
+  return { L, data, writes, routes, ownerID, ownerKey: owner.key, dev, projectID, cid, fragment, dial, reply, msg2, ownerBind,
+    loads: () => loads, getFetchCalls };
+}
+
+test("0x15 requires one authorized route, exchanges Msg1–3 and stores only after verified owner bind", async () => {
+  const f = await channelFixture(), { L, routes, fragment, ownerID, projectID, data, writes } = f;
+  const route = { state: "accepted", owner_id: ownerID, project_id: projectID };
+  await assert.rejects(L.routeFragment(fragment), /mode2-route/);
+  routes.push(route, { ...route, owner_id: "b".repeat(32) });
+  await assert.rejects(L.routeFragment(fragment), /mode2-route/);
+  routes.pop();
+  const { invite, config } = await L.routeFragment(fragment);
+  assert.equal(invite.owner_id, ownerID);
+  assert.notEqual(config.ownerUUID, ownerID);
+  assert.equal(config.authMode, "sauth");
+  const ck = new Uint8Array(32); ck[0] = 0x9e;
+  for (const valid of [false, true]) {
+    const { ch, hello, sent } = await f.dial(config);
+    assert.equal(hello.gate.invite_uuid, fragment.inviteUUID);
+    assert.equal(hello.gate.role, "initiator");
+    assert.equal(hello.auth_mode, "sauth");
+    assert.equal(hello.epoch, 0);
+    assert.ok(!JSON.stringify(hello).includes(fragment.sAuth));
+    await f.reply(ch);
+    assert.equal(sent.length, 2);
+    assert.deepEqual([...sent[0].slice(4, 7)], [1, 3, 3]);
+    await f.msg2(ch);
+    assert.equal(sent[2].length, 36);
+    assert.equal(writes.length, 0);
+    const { cipher, wire } = await f.ownerBind(ck, 0, valid);
+    await ch.frame(wire);
+    if (!valid) {
+      assert.equal(ch.code, "key-changed");
+      assert.equal(writes.length, 0);
+      continue;
+    }
+    assert.ok(ch.bound);
+    assert.equal(writes[0][1], "strict");
+    assert.equal(data.psks.get(ownerID).ck, L.b64(ck));
+    assert.equal(data.pins.get(ownerID).minV, 4);
+    for (let i = 0; i < 50 && sent.length < 4; i++) await new Promise(r => setTimeout(r, 2));
+    assert.equal(JSON.parse(L.dec.decode((await cipher.recv.open(sent[3])).plaintext)).t, "bind");
+    ch.end("closed");
+  }
+  const { ch, hello } = await f.dial();
+  assert.equal(hello.auth_mode, "sauth");
+  assert.equal(hello.gate, undefined);
+  await f.reply(ch);
+  await ch.frame((await f.ownerBind(ck, 0)).wire);
+  assert.ok(ch.bound);
+  assert.equal(f.loads(), 2, "pinned reconnect does not invoke WASM");
+  ch.end("closed");
+});
+
+test("2A holds one early bind until SAS confirmation and paired PCS uses a token and the next epoch", async () => {
+  const f = await channelFixture(), { data, ownerID, L } = f;
+  let accept;
+  const cfg = { ...f.fragment, peerUUID: "7".repeat(32), authMode: "sas",
+    confirmSAS: () => new Promise(resolve => { accept = resolve; }) };
+  const { ch } = await f.dial(cfg);
+  await f.reply(ch);
+  await f.msg2(ch);
+  const ck = new Uint8Array(32); ck[0] = 0x5c;
+  await ch.frame((await f.ownerBind(ck, 0)).wire);
+  assert.equal(ch.v4, null);
+  assert.equal(f.writes.length, 0);
+  accept(true);
+  await new Promise(r => setImmediate(r)); await ch.chain;
+  assert.ok(ch.bound);
+  ch.end("closed");
+  const pcs = await f.dial({ ...cfg, inviteUUID: undefined, rekey: true, gateSecret: ck });
+  assert.equal(pcs.hello.reseed, true);
+  assert.match(pcs.hello.gate.token, /^[a-f0-9]{64}$/);
+  await f.reply(pcs.ch);
+  await f.msg2(pcs.ch);
+  accept(true);
+  await new Promise(r => setImmediate(r)); await pcs.ch.chain;
+  assert.equal(data.psks.get(ownerID).epoch, 0);
+  const info = Buffer.concat([Buffer.from([0, f.cid.length]), Buffer.from(f.cid), Buffer.from([0,0,0,0,0,0,0,1])]);
+  const ikm = await crypto.subtle.importKey("raw", Buffer.concat([ck, ck]), "HKDF", false, ["deriveBits"]);
+  const next = new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256",
+    salt: L.enc.encode("bashboard-v4-kem-rekey"), info }, ikm, 256));
+  await pcs.ch.frame((await f.ownerBind(next, 1)).wire);
+  assert.equal(data.psks.get(ownerID).epoch, 1);
+  pcs.ch.end("closed");
+});
+
+test("pinned reconnect validates epochs and confirms pending or symmetric recovery only after bind", async () => {
+  const f = await channelFixture(), { L, ownerID, dev, cid, data, dial, reply } = f;
+  const ck = new Uint8Array(32).fill(5), next = await L.v4DeriveNextEpochCK(ck, cid, 1);
+  const base = { ownerID, deviceID: dev.id, pqMode: "kem", pqSuite: "fhqc5-aes-v1",
+    authMode: "slhdsa", epoch: 0, ck: L.b64(ck) };
+  data.psks.set(ownerID, base);
+  data.pins.set(ownerID, { ownerID, key: f.ownerKey, minV: 4, pqMode: "kem", authMode: "slhdsa" });
+  for (const bad of [{ epoch: undefined }, { epoch: -1 }, { epoch: 2 }, { pending_epoch: null },
+      { pending_epoch: 0 }, { pending_epoch: 2 }, { epoch: 2 ** 53 }, { auth_mode: "sas" }]) {
+    const { ch } = await dial();
+    await reply(ch, bad);
+    assert.ok(ch.over);
+  }
+  for (const staged of [false, true]) {
+    for (const valid of [false, true]) {
+      data.psks.set(ownerID, staged ? { ...base, pending: { kind: "symmetric", ck: L.b64(next), epoch: 1 } } : base);
+      const { ch, hello } = await dial();
+      assert.equal(hello.pending_epoch, staged ? 1 : undefined);
+      await reply(ch, { epoch: 1, pending_epoch: 2 });
+      assert.equal(data.psks.get(ownerID).epoch, 0);
+      await ch.frame((await f.ownerBind(next, 1, valid)).wire);
+      assert.equal(data.psks.get(ownerID).epoch, valid ? 1 : 0);
+      assert.equal(!!data.psks.get(ownerID).pending, staged && !valid);
+      ch.end("closed");
+    }
+  }
+  for (const valid of [false, true]) {
+    data.psks.set(ownerID, { ...base, pending: { kind: "symmetric", ck: L.b64(next), epoch: 1 } });
+    const { ch } = await dial();
+    await reply(ch, { epoch: 0, pending_epoch: 1 });
+    assert.ok(data.psks.get(ownerID).pending, "no cancellation before authentication");
+    await ch.frame((await f.ownerBind(ck, 0, valid)).wire);
+    assert.equal(!!data.psks.get(ownerID).pending, !valid, "lost ACK clears only after valid bind");
+    ch.end("closed");
+  }
+  data.psks.set(ownerID, { ...base, pending: { kind: "qr_reseed", ck: L.b64(next), epoch: 1 } });
+  const keep = await dial();
+  await reply(keep.ch);
+  await keep.ch.frame((await f.ownerBind(ck, 0)).wire);
+  assert.equal(data.psks.get(ownerID).pending.kind, "qr_reseed");
+  keep.ch.end("closed");
+  data.psks.set(ownerID, base);
+  const stale = await dial();
+  data.psks.set(ownerID, { ...base, epoch: 2 });
+  await reply(stale.ch, { epoch: 2 });
+  assert.equal(stale.ch.code, "epoch-stale-retry");
+  assert.equal(f.loads(), 0);
+  assert.equal(f.getFetchCalls(), 0);
+});
+
+test("channel delimiters, shared poison, no rekey echo and strict prepare schema", async () => {
+  const { L } = loadLoaderContext();
+  for (const bad of ["", "a\rb", "a\nb", "é".repeat(128)]) {
+    assert.throws(() => L.v4ChannelID("a", bad));
+    assert.throws(() => L.v4ChannelID(bad, "b"));
+  }
+  for (const [reseed, kind, ok] of [[undefined, undefined, true], [false, "symmetric", true],
+      [true, undefined, true], [true, "qr_reseed", true], [true, "kem_rekey", true], [true, "symmetric", false],
+      [false, "kem_rekey", false], [null, undefined, false], [false, null, false], [true, "future", false]]) {
+    assert.equal(L.validV4Control({ t: "ratchet_prepare", reseed, kind }), ok);
+  }
+  assert.equal(L.validV4Control({ t: "ratchet_commit", kind: "symmetric" }), false);
+  for (const t of ["rekey", "ratchet_prepare", "ratchet_commit"]) {
+    for (const pending_epoch of [null, 2]) assert.equal(L.validV4Control({ t, pending_epoch }), false);
+  }
+  const make = () => L.V4ChannelCipher.create("guest", "a\nb", "demo", "o", "g", "on", "gn", "psk", "psk-v1", 0, new Uint8Array(32));
+  const ch = new L.Channel({ gone() {} });
+  ch.v4 = await make();
+  await ch.handleRekey({ key_gen: 1 });
+  assert.equal(ch.ctrlOut.length, 0);
+  assert.equal(ch.v4.send.keyGen, 0);
+  assert.equal(ch.v4.recv.keyGen, 1);
+  await assert.rejects(ch.v4.recv.open(new Uint8Array(1)));
+  assert.equal(ch.v4.send.cryptoKey, null);
+  assert.ok(ch.v4.send.tk.every(b => b === 0));
+  await assert.rejects(ch.v4.send.rekey());
+  const other = await make();
+  await assert.rejects(other.send.mixEpoch(2, new Uint8Array(32)));
+  assert.ok(other.recv.poisoned && other.recv.keyBytes.every(b => b === 0));
 });

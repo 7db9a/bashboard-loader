@@ -498,6 +498,15 @@ def build_manifest(
     elif not ISO_UTC_RE.fullmatch(built):
         raise SystemExit(f"invalid --built timestamp (expected YYYY-MM-DDTHH:MM:SSZ): {built!r}")
     live = {f: hashlib.sha256(read(f, root)).hexdigest() for f in LIVE_FILES}
+    # Optional KEM asset is signed and staged alongside the shell when supplied.
+    # Keep it out of CACHED_FILES and the browser's Mode 1 update fetch list.
+    wasm = root / "pq-kem.wasm"
+    if wasm.exists() or wasm.is_symlink():
+        digest = hashlib.sha256(read_regular_bytes(wasm)).hexdigest()
+        loader = read("loader.js", root).decode("utf-8")
+        if not re.search(rf'^const MODE2_WASM_SHA256 = "{digest}";$', loader, re.MULTILINE):
+            raise ValueError("pq-kem.wasm does not match the loader pin")
+        live[wasm.name] = digest
     tests = {f: hashlib.sha256(read(f, root)).hexdigest() for f in TEST_FILES}
     doc: dict[str, Any] = {
         "built": built,

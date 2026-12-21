@@ -417,6 +417,19 @@
       eq("v4 IDB CAS: idempotent vouch does not clobber existing PSK", vRes.existed && vRes.epoch === 2, true);
       await pskDelete(testOwner);
 
+      // Mode 2 writes both stores atomically and never overwrites an occupied slot.
+      const id = hex(crypto.getRandomValues(new Uint8Array(16)));
+      const pin = { ownerID: id, ownerAlg: "ed25519", key: OWNER, pqMode: "kem", minV: 4 };
+      const rec = { ownerID: id, deviceID: guestID, pqMode: "kem", pqSuite: "fhqc5-aes-v1",
+        authMode: "sauth", epoch: 0, ck: b64(ck0) };
+      try {
+        await commitMode2Bind(pin, rec, null);
+        let refused = false;
+        try { await commitMode2Bind(pin, { ...rec, ck: b64(S4New) }, null); } catch { refused = true; }
+        eq("Mode 2 IDB first contact protects existing slot", refused && (await pskGet(id)).ck === rec.ck &&
+          (await dbGet("pins", id)).key === OWNER, true);
+      } finally { await pskDelete(id); await dbDel("pins", id); }
+
       // Channel-level Layer B checkpoint, interrupted-checkpoint (F5 + Seam 3 implicit commit),
       // sibling-tab epoch-mismatch -> epoch-stale-retry, and concurrent-sending end() poison tests.
       const savedDev = device;
@@ -440,6 +453,8 @@
         const prep1 = await ownerB.send.seal(0, enc.encode(JSON.stringify({ t: "ratchet_prepare", epoch: 1 })));
         await ch.frame(prep1);
         await waitSent(ch.dc, 1);
+        const staged = await pskGet(chOwner);
+        eq("Layer B retains current and pending until commit", staged.epoch === 0 && staged.pending.epoch === 1, true);
         const ack1Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[0])).plaintext));
         const chCk1 = await v4DeriveNextEpochCK(chCk0, chCid, 1);
         const chKConf1 = await v4DeriveConfirmKey(chCk1, chCid, 1);
@@ -456,6 +471,8 @@
         await ownerB.recv.mixEpoch(1, chCk1);
         await ch.frame(commit1);
         await waitSent(ch.dc, 2);
+        const confirmed = await pskGet(chOwner);
+        eq("Layer B retires old key after commit", confirmed.epoch === 1 && !confirmed.pending, true);
         const req1Obj = JSON.parse(utf8Dec.decode((await ownerB.recv.open(ch.dc.sent[1])).plaintext));
         eq("v4 Channel Layer B: ratchet_commit unpauses and flushes req under (epoch 1, gen 1, seq 0)",
           req1Obj.t === "req" && req1Obj.path === "/api/p/demo/state" && ch.sendPaused === false && ch.pskEpoch === 1, true);

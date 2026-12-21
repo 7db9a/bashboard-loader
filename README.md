@@ -11,8 +11,9 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.4.0. Plain JavaScript, no build step, no dependencies, nothing loaded from any
-other site. It stays dependency-free and readable on purpose, so its trust boundary can be audited in one sitting:
+Version 3.4.0. This is an unpublished candidate. The shell and Mode 1 use
+plain JavaScript and browser APIs. Only an explicit Mode 2 bootstrap or KEM
+rekey loads the optional same-origin WebAssembly module.
 
 | File | What it is |
 | --- | --- |
@@ -45,7 +46,7 @@ owner QR invites (`82/98/114 B` for `128f`/`192s`/`256s`), `0x14` PQ vouch QRs
 + `SLH-DSA-SHA2` protects PSK-established transport and authentication without ECC/RSA;
 it does not protect a compromised browser, publishing origin, or endpoint.
 
-**v0.2.0 Mode 2 remote KEM (`pq-kem.wasm`, optional lazy-loaded):** Mode 1 (`pq_mode = "psk"`)
+**Mode 2 remote KEM (`pq-kem.wasm`, optional lazy-loaded):** Mode 1 (`pq_mode = "psk"`)
 remains 100% zero-dependency WebCrypto JS and **never** fetches, compiles, or instantiates
 `pq-kem.wasm`. When Mode 2 (`pq_mode = "kem"`, e.g. a `0x15` Profile 2C `S_auth` invite or
 Profile 2A `BB-SAS-v4` remote pairing) is explicitly triggered, `loader.js` lazily fetches
@@ -54,12 +55,43 @@ enforces `WebAssembly.Module.imports(mod).length === 0` and `abi_version() === 3
 fresh single-use `WebAssembly.Instance` per handshake, and unconditionally calls `kem_wipe()`
 on completion, rejection, timeout, or error (strictly after `fhqc2_finalize_2a()` for 2A).
 
+**Pairing and recovery in 3.4.0**
+
+* The tag `0x15` fragment carries an invite UUID, a random owner UUID, a
+  project ID and a one-time secret. The Loader looks up exactly one accepted
+  route for that project. A missing or ambiguous route stops the attempt.
+  The secret stays in memory for the handshake. The signed owner bind must
+  verify against the account and any prior identity pin before the browser
+  writes the new root and pin in one strict IndexedDB transaction.
+* Trusted provisioning can call `startMode2Board(invite, config)` with a
+  signaling target and the Mode 2 UUIDs, project ID, `pqMode` and `authMode`.
+  Profile 2A requires a human comparison of the session code. Paired PCS uses
+  `rekey: true`, the paired slot and gate secret. Normal reconnects for
+  `sas`, `slhdsa` and `sauth` use the pinned root without WebAssembly.
+  Production ABI v3 supports bootstrap for 2A and 2C only.
+* Traffic rekeys are directional. The guest keeps the current key and a
+  pending key until it verifies a commit, authenticates the first frame at
+  the new epoch or verifies the reconnect bind. A lost symmetric checkpoint
+  permits at most one derivation. QR and KEM re-seeds require fresh input.
+* The owner algorithm is part of the safety code and fingerprint for SLH-DSA
+  identities. Existing Ed25519 comparisons stay unchanged. Loading a stored
+  SLH-DSA key recomputes its public root from the seeds.
+
+**Publish blockers.** The owner service must register the gate and invite,
+provision signaling routes and supply the 2A and 2C approval callbacks.
+Paired 2C rekeys also need the matching authentication secret on the owner.
+Before release, configure the offline signing public key, supply and test
+the pinned ABI v3 artifact, and verify a complete pairing on the target
+deployment. The release helper includes a local `pq-kem.wasm` in the signed
+manifest and immutable staging tree only if it matches the JavaScript pin.
+The service worker never precaches it.
+
 Reproducible Gandalf `ba5f88d` dual-suite `pq-kem.wasm` build (`FrodoKEM-1344-AES/SHAKE + HQC-5`, ABI v3):
 ```sh
 cd ~/projects/gandalf && ./scripts/build_wasm.sh <dest>/pq-kem.wasm
 ```
 Expected SHA-256: `1559dcae872bbd5e5c4ea45a4755576cba61fc1b2bd11a3e35ea28c09ab09dd0`.
-Run the Mode 2 unit test suite with `node --test test/mode2.test.mjs` (set `PQ_KEM_WASM_PATH=/path/to/pq-kem.wasm` on a build host to also smoke-test the live artifact). IndexedDB `readwrite` transactions writing `psks` or `pins` request `{ durability: "strict" }` with automatic fallback for older browsers.
+Run the Mode 2 unit test suite with `node --test test/mode2.test.mjs` (set `PQ_KEM_WASM_PATH=/path/to/pq-kem.wasm` on a build host to also smoke-test the live artifact). IndexedDB `readwrite` transactions writing `psks` or `pins` request `{ durability: "strict" }` with fallback for older browsers on single-store operations. Mode 2 bind requires the strict two-store transaction.
 
 ## What you see
 
@@ -200,15 +232,15 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `fab23de8691ac94e073feb96750c68055ee5293a566c6bd207668e5ef800ccea` |
-| `loader.js` | `dd6f1c9f187b7627a8a34bf4b2806661045b1065f1cf58da06533eea94c72b43` |
+| `index.html` | `e30ba9f960a2f9ba8e7ded4bc89c21ad2c33346c3e40c46fb9008b45950ef103` |
+| `loader.js` | `dd195e68ef62d8fcca281d70b49e2e36466d6fa38aba64dc00f3725d77032fd7` |
 | `loader.css` | `48491e356ef2d66a75250b38d1a6cd81064b616c909489ca9213b149669237e3` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `a1344c0158ffcc9fdae95f18c16c31ed820371934b041c9aed4ab6c2d2846f4b` |
+| `sw.js` | `37ce3519f2519daf33f4c795bfdaa38a801db53f5582992c03c53b473486d7c8` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |
-| `test/test.js` | `6bb7594965559961ab5f8544c825611d4a1b786ce026009a7bcc2ae83912f4a1` |
+| `test/test.js` | `ab066b7ee82b51e8f0a2a913905bda60443f6d1a5917665acd86e46ce4e2011d` |
 <!-- /hashes -->
 
 ## The board's frame
@@ -447,8 +479,8 @@ The service worker caches the loader's own files (`index.html`, `loader.js`,
 `loader.css`, `frame.html`, the manifest and the icon) under a versioned cache name
 (`bashboard-loader-<VERSION>`), verifies every file's SHA-256 against `FILE_HASHES`
 during `install` and again before serving from cache, and leaves every other request
-alone (the worker never caches rendezvous or board data. The optional artifact cache uses IndexedDB). A board itself needs its
-owner's machine online.
+alone. The worker never caches rendezvous or board data. The optional artifact
+cache uses IndexedDB. A board itself needs its owner's machine online.
 
 **Explicit update gate (`updateViaCache: "none"`, no automatic `skipWaiting()`):**
 `loader.js` registers `sw.js` with `{ updateViaCache: "none" }` so HTTP caches cannot

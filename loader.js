@@ -531,10 +531,11 @@ const accountID = async (alg, key) => hex((await sha256(alg + "\n" + key)).slice
 const shortID = id => String(id || "").slice(0, 16);
 
 // ---------------------------------------------------------------- the URL fragment
-// Three kinds arrive after '#' and are wiped before the first await:
+// Invites arrive after '#' and are wiped before the first await:
 //   - v3 guest invite (0x01 in person, 0x02 copied link; 65 bytes)
 //   - v4 post-quantum guest invite / re-seed (0x11 qr, 0x12 link, 0x13 reseed; 81 bytes, 32 B secret S)
 //   - v4 32-byte add-device vouch QR (0x14; 2 + 32 + keyLen + 1 + labelLen bytes)
+//   - v4 Mode 2C (0x15, 81 bytes, distinct from Mode 1)
 //   - passkey enrollment (0x03; 56 bytes)
 // The fragment is never sent to a server; parsing here only checks lengths and tags.
 const QR_CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -565,9 +566,10 @@ function parseFragmentInvite(hash) {
     const nonZero = a => a.some(b => b !== 0);
     if (!nonZero(inviteUUID) || !nonZero(ownerUUID) || !nonZero(sAuth))
       throw new Error("this Mode 2 invite link is damaged");
-    return { v: 4, type: "mode2-sauth", tag: 0x15, pqMode: "kem", authMode: "sauth",
-      projectID: hex(raw.slice(1, 17)), inviteUUID: hex(inviteUUID), ownerUUID: hex(ownerUUID),
-      sAuth: b64(sAuth) };
+    const invite = { v: 4, type: "mode2-sauth", tag: 0x15, pqMode: "kem", authMode: "sauth",
+      projectID: hex(raw.slice(1, 17)), inviteUUID: hex(inviteUUID), ownerUUID: hex(ownerUUID), sAuth: b64(sAuth) };
+    zeroBytes(raw); zeroBytes(sAuth);
+    return invite;
   }
   if (raw.length >= 2 + 32 + 32 + 1 && raw[0] === 0x14) {
     return { v: 4, type: "vouch", tag: 0x14, raw: s };
@@ -814,6 +816,13 @@ function v4ValidateHello(v, pqMode, pqSuite, authMode) {
   }
   return false;
 }
+function validV4Control(f) {
+  if (f.t !== "hello" && f.pending_epoch !== undefined) return false;
+  if (f.t !== "ratchet_prepare")
+    return f.kind === undefined && (f.reseed === undefined || (f.t === "hello" && typeof f.reseed === "boolean"));
+  if (f.reseed === true) return f.kind === undefined || f.kind === "qr_reseed" || f.kind === "kem_rekey";
+  return (f.reseed === undefined || f.reseed === false) && (f.kind === undefined || f.kind === "symmetric");
+}
 function v4CheckTranscriptField(name, val, allowSpace) {
   const s = String(val ?? ""), min = allowSpace ? 0x20 : 0x21;
   for (let i = 0; i < s.length; i++) {
@@ -822,6 +831,8 @@ function v4CheckTranscriptField(name, val, allowSpace) {
   }
 }
 function v4ChannelID(ownerID, deviceID) {
+  if (typeof ownerID !== "string" || typeof deviceID !== "string" || /[\r\n]/.test(ownerID + deviceID))
+    throw new Error("invalid channel identifier");
   if (!ownerID || !deviceID) throw new Error("owner_id and device_id must be non-empty");
   const cid = ownerID + "\n" + deviceID;
   const n = enc.encode(cid).length;
@@ -954,6 +965,10 @@ class V4DirCipher {
     }
   }
   poison() {
+    this.wipe();
+    if (this.sibling) this.sibling.wipe();
+  }
+  wipe() {
     this.poisoned = true;
     this.cryptoKey = null;
     zeroBytes(this.tk);
@@ -985,6 +1000,7 @@ class V4DirCipher {
       this.poison();
       throw e;
     }
+    if (this.poisoned) throw new Error("v4 channel poisoned");
     const header = concat(Uint8Array.of(V4_WIRE_VERSION, flags), be32(useGen), be64(useSeq));
     this.bytesInGen += plaintextBytes.length;
     this.framesInGen++;
@@ -1008,6 +1024,7 @@ class V4DirCipher {
       this.poison();
       throw new Error("v4 frame authentication failed");
     }
+    if (this.poisoned) { zeroBytes(pt); throw new Error("v4 channel poisoned"); }
     this.seqNo++;
     this.bytesInGen += pt.length;
     this.framesInGen++;
@@ -1022,6 +1039,7 @@ class V4DirCipher {
       nextTK = await v4DeriveRekey(this.tk, this.dir, this.transcriptHash, nextGen);
       nextK = await v4DeriveTrafficKey(nextTK, this.dir, nextGen);
       const nextCK = await crypto.subtle.importKey("raw", nextK, "AES-GCM", false, ["encrypt", "decrypt"]);
+      if (this.poisoned) throw new Error("v4 channel poisoned");
       zeroBytes(this.tk); zeroBytes(this.keyBytes);
       this.tk = nextTK; this.keyBytes = nextK; this.cryptoKey = nextCK;
       this.keyGen = nextGen; this.seqNo = 0; this.bytesInGen = 0; this.framesInGen = 0; this.genStarted = now;
@@ -1040,6 +1058,7 @@ class V4DirCipher {
       nextTK = await v4DeriveEpochMix(this.tk, nextCK, this.dir, this.transcriptHash, nextEpoch, nextGen);
       nextK = await v4DeriveTrafficKey(nextTK, this.dir, nextGen);
       const nextKey = await crypto.subtle.importKey("raw", nextK, "AES-GCM", false, ["encrypt", "decrypt"]);
+      if (this.poisoned) throw new Error("v4 channel poisoned");
       zeroBytes(this.tk); zeroBytes(this.keyBytes);
       this.tk = nextTK; this.keyBytes = nextK; this.cryptoKey = nextKey;
       this.epoch = nextEpoch; this.keyGen = nextGen; this.seqNo = 0; this.bytesInGen = 0; this.framesInGen = 0; this.genStarted = now;
@@ -1066,6 +1085,14 @@ class V4DirCipher {
 class V4ChannelCipher {
   constructor(role, channelID, transcriptHash, send, recv) {
     Object.assign(this, { role, channelID, transcriptHash, send, recv });
+    send.sibling = recv; recv.sibling = send;
+  }
+  adoptRecv(candidate) {
+    if (this.recv.poisoned || candidate.poisoned) { candidate.poison(); throw new Error("v4 channel poisoned"); }
+    this.recv.sibling = null;
+    this.recv.poison();
+    this.recv = this.send.sibling = candidate;
+    candidate.sibling = this.send;
   }
   static async create(role, channelID, projectID, ownerFP, guestFP, ownerNonce, guestNonce, pqMode, pqSuite, epoch, ck, now = Date.now()) {
     if (role !== "owner" && role !== "guest") throw new Error("invalid v4 role");
@@ -2180,17 +2207,44 @@ async function loadPskMeta() {
 async function pskGet(ownerID) {
   return withPskLock(ownerID, () => dbGet("psks", ownerID));
 }
-async function pskPutCAS(ownerID, expectedEpoch, nextRecord) {
+async function pskPutCAS(ownerID, expectedEpoch, nextRecord, expected = null) {
   return idbTx("psks", "readwrite", (os, tx, setRes) => {
     const req = os.get(ownerID);
     req.onsuccess = () => {
       const cur = req.result || null;
       const curEp = cur ? cur.epoch : null;
-      if (curEp !== expectedEpoch) { tx.abort(); return; }
+      if (curEp !== expectedEpoch || (expected && (!cur || cur.ck !== expected.ck ||
+          cur.pending?.ck !== expected.pending?.ck || cur.pending?.epoch !== expected.pending?.epoch ||
+          cur.pending?.kind !== expected.pending?.kind))) { tx.abort(); return; }
       os.put(nextRecord, ownerID);
       setRes(nextRecord);
     };
   });
+}
+// The authenticated bind installs the identity and KEM root in one durable
+// transaction. Recheck both records inside the transaction for sibling tabs.
+async function commitMode2Bind(pin, rec, base) {
+  const id = rec.ownerID;
+  await withPskLock(id, async () => {
+    const db = await openDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(["psks", "pins"], "readwrite", { durability: "strict" });
+      tx.oncomplete = resolve;
+      tx.onerror = tx.onabort = () => reject(tx.error || new Failure("epoch-mismatch"));
+      const psks = tx.objectStore("psks"), pins = tx.objectStore("pins");
+      const getPsk = psks.get(id), getPin = pins.get(pinKey(id));
+      getPin.onsuccess = () => {
+        const cur = getPsk.result, old = getPin.result;
+        if (base ? !cur || !old || cur.pending || cur.ck !== base.ck || cur.epoch !== base.epoch ||
+            cur.deviceID !== rec.deviceID || cur.pqMode !== "kem" || cur.pqSuite !== rec.pqSuite ||
+            cur.authMode !== rec.authMode : cur || old?.pqMode || old?.minV >= 4) return tx.abort();
+        if (old && (old.key !== pin.key || normalizeOwnerAlg(old.ownerAlg) !== pin.ownerAlg)) return tx.abort();
+        psks.put(rec, id);
+        pins.put({ ...old, ...pin }, pinKey(id));
+      };
+    });
+  });
+  pskNotify({ t: "psk-updated", ownerID: id, epoch: rec.epoch, authTier: rec.authTier, pqMode: "kem", pqSuite: rec.pqSuite });
 }
 async function pskInstallOrReseed(ownerID, deviceID, secretBytes, mode) {
   return withPskLock(ownerID, async () => {
@@ -2206,6 +2260,7 @@ async function pskInstallOrReseed(ownerID, deviceID, secretBytes, mode) {
       pskNotify({ t: "psk-updated", ownerID, epoch: 0, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
       return { epoch: 0, authTier, reseeded: false };
     }
+    if (cur.pqMode !== V4_PQ_MODE_PSK) throw new Failure("pq-downgrade");
     const nextEp = cur.epoch + 1;
     const curCK = unb64(cur.ck);
     let nextCK = null;
@@ -2222,7 +2277,7 @@ async function pskInstallOrReseed(ownerID, deviceID, secretBytes, mode) {
     }
   });
 }
-async function pskAdvanceEpoch(ownerID, deviceID, expectedEpoch, sNew = null) {
+async function pskAdvanceEpoch(ownerID, deviceID, expectedEpoch, sNew = null, stage = false) {
   return withPskLock(ownerID, async () => {
     const cid = v4ChannelID(ownerID, deviceID);
     const cur = await dbGet("psks", ownerID);
@@ -2235,14 +2290,31 @@ async function pskAdvanceEpoch(ownerID, deviceID, expectedEpoch, sNew = null) {
         ? await v4DeriveReseedCK(curCK, sNew, cid, nextEp)
         : await v4DeriveNextEpochCK(curCK, cid, nextEp);
       const authTier = sNew ? "reseed" : (cur.authTier || "qr");
-      const rec = { ownerID, deviceID, pqMode: cur.pqMode || V4_PQ_MODE_PSK, pqSuite: cur.pqSuite || V4_PQ_SUITE_PSK_V1,
-        authTier, epoch: nextEp, ck: b64(nextCK), updatedAt: new Date().toISOString() };
-      await pskPutCAS(ownerID, expectedEpoch, rec);
-      pskNotify({ t: "psk-updated", ownerID, epoch: nextEp, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
+      const update = { epoch: nextEp, ck: b64(nextCK) };
+      if (cur.pending && (cur.pending.kind !== "symmetric" || cur.pending.epoch !== nextEp || cur.pending.ck !== update.ck))
+        throw new Failure("epoch-mismatch");
+      const rec = stage ? { ...cur, pending: { ...update, kind: "symmetric" } }
+        : { ...cur, ...update, authTier, pending: undefined };
+      rec.updatedAt = new Date().toISOString();
+      await pskPutCAS(ownerID, expectedEpoch, rec, cur);
+      if (!stage) pskNotify({ t: "psk-updated", ownerID, epoch: nextEp, authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
       return { epoch: nextEp, nextCK: new Uint8Array(nextCK), authTier };
     } finally {
       zeroBytes(curCK); zeroBytes(nextCK);
     }
+  });
+}
+async function pskConfirmEpoch(ownerID, epoch, ck, snapshot = null) {
+  return withPskLock(ownerID, async () => {
+    const cur = await dbGet("psks", ownerID), key = b64(ck);
+    if (cur && cur.epoch === epoch && cur.ck === key) return;
+    if (!cur || cur.epoch + 1 !== epoch || (snapshot && cur.ck !== snapshot.ck) ||
+        (cur.pending ? cur.pending.epoch !== epoch || cur.pending.ck !== key : !snapshot || snapshot.pending))
+      throw new Failure("epoch-mismatch");
+    const rec = { ...cur, epoch, ck: key, updatedAt: new Date().toISOString() };
+    delete rec.pending;
+    await pskPutCAS(ownerID, cur.epoch, rec, cur);
+    pskNotify({ t: "psk-updated", ownerID, epoch, authTier: rec.authTier, pqMode: rec.pqMode, pqSuite: rec.pqSuite });
   });
 }
 async function pskInstallVouchCK0(ownerID, deviceID, secretBytes) {
@@ -2716,6 +2788,10 @@ function clearPendingEnroll(pe) {
 async function loadQrInvites() {
   qrPending = ((await dbGet("kv", "qrInvites")) || []).filter(p => p && p.inviteID &&
     p.expires > Date.now() && p.state !== "done");
+  // A pending invite can survive an upgrade from the pre-v4 safety formula.
+  for (const p of qrPending) {
+    p.code12 = await safetyCode(p.ownerKey, device.alg, device.key, p.ownerAlg);
+  }
   return qrPending;
 }
 async function saveQrInvites() { await dbPut("kv", "qrInvites", qrPending); }
@@ -2754,9 +2830,48 @@ function maybeRouteFragment() {
   routeFragment(f).catch(e => note(say(e.code || "network"), true));
 }
 async function routeFragment(f) {
+  if (f.type === "mode2-sauth") return handleMode2SAuth(f);
   if (f.type === "enroll") return handleEnroll(f);
   if (f.type === "vouch") return handleVouchFragment(f);
   return handleGuestQR(f);
+}
+// 0x15 has a random responder UUID, not a signaling account or a public key.
+// Resolve only an authorized project route. Never send S_auth to the rendezvous.
+async function handleMode2SAuth(f) {
+  if (f.tag !== MODE2_TAG_SAUTH_INVITE || f.v !== 4 || f.pqMode !== "kem" || f.authMode !== "sauth" ||
+      !/^[0-9a-f]{32}$/.test(f.projectID)) throw new Failure("mode2-invite");
+  mode2ParseUUIDHex(f.ownerUUID);
+  mode2ParseUUIDHex(f.inviteUUID);
+  const secret = unb64(f.sAuth);
+  try {
+    if (secret.length !== 32 || mode2IsAllZero(secret)) throw new Failure("mode2-invite");
+    const { received } = await rv("GET", "/v2/invites");
+    const routes = (received || []).filter(r => r.state === "accepted" && r.project_id === f.projectID &&
+      /^[0-9a-f]{32}$/.test(r.owner_id));
+    if (routes.length !== 1) throw new Failure("mode2-route");
+    const ownerID = routes[0].owner_id;
+    const saved = accepted[ownerID + "/" + f.projectID];
+    return startMode2Board({ owner_id: ownerID, project_id: f.projectID, seal: {
+      owner_name: saved?.owner || shortID(ownerID), project_name: saved?.project || shortID(f.projectID), via: "kem",
+    } }, { projectID: f.projectID, ownerUUID: f.ownerUUID, inviteUUID: f.inviteUUID, pqMode: "kem",
+      authMode: "sauth", peerUUID: hex(mode2NewUUID()), sAuth: secret.slice() });
+  } finally { zeroBytes(secret); }
+}
+
+// Trusted provisioning can also supply a 2A invite or paired PCS parameters.
+// The configuration is consumed once and never serialized by saveOpen().
+function startMode2Board(invite, config) {
+  const key = invite.owner_id + "/" + invite.project_id;
+  const b = boards.get(key) || new Board(invite);
+  if (b.mode2 || (b.ch && !b.ch.over)) {
+    zeroBytes(config.sAuth); zeroBytes(config.gateSecret);
+    throw new Failure("busy");
+  }
+  b.mode2 = config;
+  b.requireKEM = true;
+  show(b);
+  b.reconnect(true);
+  return b;
 }
 async function handleVouchFragment(f) {
   setPane(true);
@@ -3293,17 +3408,25 @@ class Channel {
     });
     this.settled = new Promise(ok => this.settle = ok);
   }
-  async open(opts = null) {
-    const { ownerID, projectID } = this.board;
-    const allowHidden = Boolean(opts && opts.allowHidden);
+  async prepareSecurity(mode2) {
+    const { ownerID } = this.board;
     const [pin, psk] = await Promise.all([dbGet("pins", pinKey(ownerID)), pskGet(ownerID)]);
+    if (this.over) return;
     const pinnedPQ = !!(pin && (pin.pqMode || (pin.minV && pin.minV >= 4)));
     if (pinnedPQ && !psk) return this.end("no-psk");
     if (psk) {
       this.isV4 = true;
+      this.psk = psk;
       this.pskEpoch = psk.epoch;
+      this.authMode = psk.authMode || "";
       this.pqMode = psk.pqMode || V4_PQ_MODE_PSK;
       this.pqSuite = psk.pqSuite || V4_PQ_SUITE_PSK_V1;
+      if (!v4ValidateHello(4, this.pqMode, this.pqSuite, this.authMode) ||
+          (pin?.pqMode && pin.pqMode !== this.pqMode) || (pin?.pqSuite && pin.pqSuite !== this.pqSuite) ||
+          (pin?.authMode && pin.authMode !== this.authMode) || psk.deviceID !== device.id ||
+          !Number.isSafeInteger(psk.epoch) || psk.epoch < 0 || (psk.pending &&
+          (!Number.isSafeInteger(psk.pending.epoch) || psk.pending.epoch !== psk.epoch + 1)))
+        return this.end("pq-downgrade");
       try {
         this._initCK = unb64(psk.ck);
         if (this._initCK.length !== V4_SECRET_BYTES) throw new Error("bad ck length");
@@ -3312,6 +3435,15 @@ class Channel {
         return this.end("no-psk");
       }
     }
+    if (mode2) await this.configureMode2(mode2, psk);
+    if ((this.board.requireKEM || this.board.via === "kem") && this.pqMode !== "kem") return this.end("pq-downgrade");
+  }
+  async open(opts = null) {
+    const { ownerID, projectID } = this.board;
+    const allowHidden = Boolean(opts && opts.allowHidden);
+    try { await this.prepareSecurity(opts?.mode2); }
+    finally { zeroBytes(opts?.mode2?.sAuth); zeroBytes(opts?.mode2?.gateSecret); }
+    if (this.over) return;
     const [s, turn, cert] = await Promise.all([signal({ allowHidden }), rv("POST", "/v2/turn", { owner_id: ownerID, project_id: projectID }), certificate()]);
     if (this.over) return;
     this.relayOnly = Boolean(this.board._nextRelayOnly);
@@ -3495,9 +3627,112 @@ class Channel {
     if (this.isV4) {
       const h = { t: "hello", v: V4_VERSION, nonce: this.nonce, pq_mode: this.pqMode, pq_suite: this.pqSuite, epoch: this.pskEpoch };
       if (this.authMode) h.auth_mode = this.authMode;
+      if (this.psk?.pending) h.pending_epoch = this.psk.pending.epoch;
+      if (this.m2) {
+        h.gate = this.m2.gate;
+        h.pq_suites = this.m2.offered;
+        if (this.m2.rekey) h.reseed = true;
+      }
       this.sendControl(h, { plain: true });
     } else {
       this.sendControl({ t: "hello", v: 3, nonce: this.nonce }, { plain: true });
+    }
+  }
+  async configureMode2(cfg, psk) {
+    const { peerUUID, ownerUUID, inviteUUID, authMode, rekey = false } = cfg;
+    // Production ABI v3 does not verify Profile 2B signatures.
+    if (!["sas", "sauth"].includes(authMode) || cfg.pqMode !== "kem" ||
+        (authMode === "sauth" && !inviteUUID && !rekey) ||
+        cfg.projectID !== this.board.projectID || !!psk !== rekey ||
+        (rekey && (psk.pending || psk.pqMode !== "kem" || psk.authMode !== authMode ||
+          psk.epoch >= Number.MAX_SAFE_INTEGER || inviteUUID ||
+          (psk.ownerUUID && psk.ownerUUID !== ownerUUID) || (psk.peerUUID && psk.peerUUID !== peerUUID))))
+      throw new Failure("pq-downgrade");
+    const channelID = mode2BuildChannelID(ownerUUID, peerUUID, inviteUUID || cfg.slotID || peerUUID);
+    const offered = rekey ? [psk.pqSuite] : [V4_PQ_SUITE_FHQC5_AES_V1, V4_PQ_SUITE_FHQC5_SHAKE_V1];
+    if (inviteUUID) mode2ParseUUIDHex(inviteUUID, "invite_uuid");
+    const gate = inviteUUID ? { role: "initiator", peer_uuid: peerUUID, owner_uuid: ownerUUID, invite_uuid: inviteUUID }
+      : await mode2BuildHelloGateToken(cfg.gateSecret, "initiator", ownerUUID, peerUUID, peerUUID, ownerUUID);
+    const input = authMode === "sas" ? mode2BuildAuthCtx2A(peerUUID, ownerUUID) : cfg.sAuth;
+    if (!(input instanceof Uint8Array) || (authMode === "sauth" && (input.length !== 32 || mode2IsAllZero(input))))
+      throw new Failure("mode2-invite");
+    if (this.over) return;
+    this.m2 = { channelID, offered, gate, rekey, input: input.slice(), confirmSAS: cfg.confirmSAS };
+    this.isV4 = true;
+    this.pqMode = "kem"; this.pqSuite = offered[0]; this.authMode = authMode;
+  }
+  async startMode2(f) {
+    const m = this.m2;
+    if (f.epoch !== this.pskEpoch || f.pending_epoch !== undefined) return this.end("bad-epoch");
+    this.pqSuite = f.pq_suite;
+    let inst;
+    try { inst = await mode2WasmLoader.newInstance(); }
+    catch { return this.end("mode2-wasm"); }
+    if (this.over) { inst.exports.kem_wipe(); return; }
+    m.session = new Mode2InitiatorSession(inst, { suiteName: this.pqSuite, authMode: this.authMode,
+      channelID: m.channelID, authCtxOrSAuth: m.input, slotLabel: this.board.owner });
+    zeroBytes(m.input);
+    m.rx = new Mode2BootstrapReassembler();
+    for (const chunk of m.session.startMsg1().chunks) this.dc.send(chunk);
+  }
+  async receiveMode2(data) {
+    const m = this.m2;
+    const chunk = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    if (!m.rx || !(chunk instanceof Uint8Array)) return this.end("bad-frame");
+    if (m.waiting) {
+      if (m.early || !chunk.length || chunk.length > MAX_SIGNED_FRAME + V4_FRAME_OVERHEAD) return this.end("bad-frame");
+      m.early = chunk.slice();
+      return;
+    }
+    const msg = m.rx.pushChunk(chunk);
+    if (!msg) return;
+    const result = m.session.handleMsg2(msg, () => this.end("sas-rejected"));
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.end("bind-timeout"), MODE2_SAS_TIMEOUT_MS + SETUP_TIMEOUT_MS);
+    if (this.authMode === "sas") {
+      m.waiting = true;
+      for (const part of result.chunks) this.dc.send(part);
+      // Serialize confirmation with incoming frames. Only one early encrypted
+      // owner bind may arrive while the human compares the two codes.
+      const { sas12, sessionID, banner } = result;
+      const confirm = m.confirmSAS || (b => new Promise(resolve => {
+        this.board.box.replaceChildren(h("h3", {}, b.heading), h("p", { className: "code" }, group(b.code, 4)),
+          h("p", {}, b.note), h("button", { onclick: () => resolve(true) }, "Codes match"),
+          h("button", { onclick: () => resolve(false) }, "Cancel"));
+      }));
+      Promise.resolve(confirm(banner, sessionID.slice())).then(ok => this.later(async () => {
+        if (this.over) return;
+        if (ok !== true) return this.end("sas-rejected");
+        const { ck0 } = m.session.confirmSAS(sas12, sessionID);
+        await this.installMode2Cipher(ck0);
+        if (m.early) await this.frame(m.early);
+      })).catch(() => this.end("sas-rejected"));
+      return;
+    }
+    await this.installMode2Cipher(result.ck0);
+    if (!this.over) for (const part of result.chunks) this.dc.send(part);
+  }
+  async installMode2Cipher(ck0) {
+    const { ownerID, projectID } = this.board, m = this.m2;
+    const cid = v4ChannelID(ownerID, device.id);
+    let ck = ck0;
+    try {
+      if (m.rekey) {
+        const ikm = concat(this._initCK, ck0);
+        this.pskEpoch++;
+        try { ck = await hkdfSha256(ikm, enc.encode("bashboard-v4-kem-rekey"),
+          concat(lp16(enc.encode(cid)), be64(this.pskEpoch)), 32); }
+        finally { zeroBytes(ikm); }
+      }
+      const cipher = await V4ChannelCipher.create("guest", cid, projectID, this.fps[1], this.fps[0],
+        this.ownerNonce, this.nonce, "kem", this.pqSuite, this.pskEpoch, ck);
+      if (this.over) { cipher.poison(); return; }
+      this.v4 = cipher;
+      this.mode2Pending = { ck: ck.slice(), peerUUID: m.gate.peer_uuid, ownerUUID: m.gate.owner_uuid };
+      this.m2 = null;
+    } finally {
+      zeroBytes(this._initCK); this._initCK = null;
+      zeroBytes(ck0); zeroBytes(ck); m.session.wipe();
     }
   }
   async decryptV4Inbound(wire) {
@@ -3515,9 +3750,10 @@ class Channel {
           this.v4.poison();
           throw e;
         }
-        const oldRecv = this.v4.recv;
-        this.v4.recv = cand;
-        oldRecv.poison();
+        try {
+          await pskConfirmEpoch(this.board.ownerID, pr.epoch, pr.nextCK);
+          this.v4.adoptRecv(cand);
+        } catch (e) { cand.poison(); this.v4.poison(); throw e; }
         zeroBytes(pr.nextCK);
         this.pendingRatchet = null;
         this.pskEpoch = pr.epoch;
@@ -3531,6 +3767,10 @@ class Channel {
   }
   async frame(data) {
     if (this.over) return;
+    if (this.m2 && typeof data !== "string") {
+      try { await this.receiveMode2(data); } catch { this.end("crypto-error"); }
+      return;
+    }
     let text = null, frameBytes = 0;
     if (!this.isV4 || !this.v4) {
       if (typeof data !== "string") return this.end("bad-frame", true);
@@ -3573,12 +3813,16 @@ class Channel {
     let f = null;
     try { f = JSON.parse(text); } catch {}
     if (!f || typeof f !== "object" || Array.isArray(f) || !KNOWN.has(f.t)) return this.end("bad-frame", true);
+    if (!validV4Control(f)) return this.end("bad-ratchet", true);
     const frameCap = (f.t === "bind" || f.t === "add-device") ? MAX_SIGNED_FRAME : MAX_FRAME;
     if (frameBytes > frameCap) {
       if (this.v4) this.v4.poison();
       return this.end("bad-frame", true);
     }
     const { ownerID, projectID } = this.board;
+    if (this.isV4 && !this.v4 && f.t !== "hello" && f.t !== "error") return this.end("bad-frame");
+    if (f.t === "hello" && this.isV4 && (frameBytes > 4096 || f.pq_suites !== undefined ||
+        f.gate !== undefined || f.reseed !== undefined)) return this.end("bad-frame");
     if (f.t === "hello") {
       if (this.ownerNonce) return this.end("bad-frame", true);
       if (!this.isV4) {
@@ -3596,36 +3840,39 @@ class Channel {
         // Unified FSR-v4 hello validation (Seam 1 + DS-6 fail-closed mode/suite/auth_mode pinning).
         if (typeof f.v !== "number" || f.v < V4_VERSION || !f.pq_mode) return this.end("pq-downgrade", true);
         if (!v4ValidateHello(f.v, f.pq_mode, f.pq_suite, f.auth_mode)) return this.end("unsupported-pq", true);
-        if (f.pq_mode !== this.pqMode || f.pq_suite !== this.pqSuite || (this.authMode && f.auth_mode !== this.authMode))
+        if (f.pq_mode !== this.pqMode || (this.m2 ? !this.m2.offered.includes(f.pq_suite) : f.pq_suite !== this.pqSuite) || (this.authMode && f.auth_mode !== this.authMode))
           return this.end("pq-downgrade", true);
         if (typeof f.nonce !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(f.nonce)) return this.end("bad-frame", true);
-        if (!Number.isSafeInteger(f.epoch) || f.epoch < 0) return this.end("bad-frame", true);
-        if (f.epoch > this.pskEpoch) {
-          if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
-          if (!this.board._epochStaleRetried) {
-            const fresh = await pskGet(ownerID).catch(() => null);
-            if (fresh && fresh.epoch >= f.epoch) {
-              this.board._epochStaleRetried = true;
-              return this.end("epoch-stale-retry");
-            }
+        if (!Number.isSafeInteger(f.epoch) || f.epoch < 0 || (f.pending_epoch !== undefined &&
+            (!Number.isSafeInteger(f.pending_epoch) || f.pending_epoch !== f.epoch + 1))) return this.end("bad-epoch");
+        if (!this.m2 && f.epoch > this.pskEpoch && !this.board._epochStaleRetried) {
+          const fresh = await pskGet(ownerID);
+          if (fresh?.epoch > this.pskEpoch) {
+            this.board._epochStaleRetried = true;
+            return this.end("epoch-stale-retry");
           }
-          return this.end("epoch-stale");
         }
-        if (f.epoch + 1 < this.pskEpoch) {
-          if (this._initCK) { zeroBytes(this._initCK); this._initCK = null; }
-          return this.end("bad-epoch");
-        }
+        if (Math.abs(f.epoch - this.pskEpoch) > 1) return this.end("bad-epoch");
+        this.cancelStale = f.epoch === this.pskEpoch && this.psk?.pending?.kind === "symmetric";
         this.ownerNonce = f.nonce;
         this.hello();
         const own = sdpFingerprint(this.pc.currentLocalDescription?.sdp), peer = sdpFingerprint(this.pc.currentRemoteDescription?.sdp);
         if (!own || !peer) return this.end("owner-key");
         this.fps = [own, peer];
+        if (this.m2) return this.startMode2(f);
         if (!this._initCK) return this.end("no-psk");
         const ck = this._initCK; this._initCK = null;
         try {
           const cid = v4ChannelID(ownerID, device.id);
-          this.v4 = await V4ChannelCipher.create("guest", cid, projectID, peer, own, f.nonce, this.nonce,
-            this.pqMode, this.pqSuite, this.pskEpoch, ck);
+          if (f.epoch > this.pskEpoch) {
+            this.nextBindCK = this.psk.pending ? unb64(this.psk.pending.ck) : await v4DeriveNextEpochCK(ck, cid, f.epoch);
+            this.pskEpoch = f.epoch;
+          }
+          if (this.over) { zeroBytes(ck); zeroBytes(this.nextBindCK); return; }
+          const cipher = await V4ChannelCipher.create("guest", cid, projectID, peer, own, f.nonce, this.nonce,
+            this.pqMode, this.pqSuite, this.pskEpoch, this.nextBindCK || ck);
+          if (this.over) { cipher.poison(); zeroBytes(ck); return; }
+          this.v4 = cipher;
         } catch {
           zeroBytes(ck);
           return this.end("crypto-error", true);
@@ -3637,13 +3884,45 @@ class Channel {
       }
     } else if (f.t === "bind") {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
-      const pin = await dbGet("pins", pinKey(ownerID));
-      this.board.seen = f.key;
+      let pin = await dbGet("pins", pinKey(ownerID));
+      if (pin) this.board.seen = f.key;
       this.board.seenAlg = f.alg;
       const bindAlg = normalizeOwnerAlg(f.alg);
-      const pinAlg = normalizeOwnerAlg(pin && pin.ownerAlg);
-      if (!pin || f.key !== pin.key || bindAlg !== pinAlg || await accountID(bindAlg, f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce), bindAlg))
+      if ((!pin && (!this.mode2Pending || this.psk)) ||
+          (pin && (f.key !== pin.key || bindAlg !== normalizeOwnerAlg(pin.ownerAlg))) ||
+          await accountID(bindAlg, f.key) !== ownerID ||
+          !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce), bindAlg))
         return this.end("key-changed", true);
+      if (this.over) return;
+      if (this.mode2Pending) {
+        const { ck, peerUUID, ownerUUID } = this.mode2Pending;
+        const pq = { pqMode: "kem", pqSuite: this.pqSuite, authMode: this.authMode, authTier: this.authMode };
+        const at = new Date().toISOString();
+        pin = { ownerID, ownerName: this.board.owner, at, ...pin, ...pq, key: f.key, ownerAlg: bindAlg, matched: true, minV: 4 };
+        try {
+          await commitMode2Bind(pin, { ownerID, deviceID: device.id, peerUUID, ownerUUID, ...pq,
+            epoch: this.pskEpoch, ck: b64(ck), updatedAt: at }, this.psk);
+        } catch { return this.end("unavailable"); }
+        finally { zeroBytes(ck); this.mode2Pending = null; }
+        if (this.over) return;
+        this.board.pin = pin;
+        this.board.requireKEM = true;
+        this.sendControl({ t: "bind", id: device.id, alg: device.alg, key: device.key, label: device.label,
+          sig: await sign(device, bindMessage("guest", ownerID, device.id, projectID, this.fps[0], this.fps[1], this.ownerNonce)) });
+      }
+      if (this.nextBindCK) {
+        try { await pskConfirmEpoch(ownerID, this.pskEpoch, this.nextBindCK, this.psk); }
+        catch { return this.end("bad-epoch"); }
+        finally { zeroBytes(this.nextBindCK); this.nextBindCK = null; }
+      } else if (this.cancelStale) {
+        // The verified owner stayed at e after a lost ACK. Discard only the
+        // symmetric prepare present in the exact snapshot used for this dial.
+        const snapshot = this.psk, rec = { ...snapshot };
+        delete rec.pending;
+        try { await withPskLock(ownerID, () => pskPutCAS(ownerID, snapshot.epoch, rec, snapshot)); }
+        catch { return this.end("bad-epoch"); }
+      }
+      this.psk = null;
       this.bound = true;
       if (this.isV4 && (!pin.pqMode || (pin.minV || 0) < 4)) {
         pin.pqMode = this.pqMode; pin.pqSuite = this.pqSuite; pin.minV = 4;
@@ -3702,14 +3981,10 @@ class Channel {
     }
     try { await this.v4.recv.rekey(); }
     catch { this.v4.poison(); return this.end("crypto-error"); }
-    // Echo rekey on outbound stream using Guest's OWN send.keyGen + 1, then rotate outbound TK_g2o.
-    this.sendControl(null, {
-      makeJson: () => JSON.stringify({ t: "rekey", key_gen: this.v4.send.keyGen + 1 }),
-      afterSend: async () => { if (this.v4) await this.v4.send.rekey(); },
-    });
+    // Outbound rotation is independent and driven by drainOut().
   }
   async handleRatchetPrepare(f) {
-    if (this.pendingRatchet || !Number.isSafeInteger(f.epoch) || f.epoch !== this.v4.recv.epoch + 1 || f.reseed) {
+    if (!validV4Control(f) || this.pendingRatchet || !Number.isSafeInteger(f.epoch) || f.epoch !== this.v4.recv.epoch + 1 || f.reseed) {
       this.v4.poison();
       return this.end("bad-ratchet", true);
     }
@@ -3717,7 +3992,7 @@ class Channel {
     const expectedEpoch = f.epoch - 1;
     let adv;
     try {
-      adv = await pskAdvanceEpoch(this.board.ownerID, device.id, expectedEpoch, null);
+      adv = await pskAdvanceEpoch(this.board.ownerID, device.id, expectedEpoch, null, true);
     } catch (e) {
       this.sendPaused = false;
       this.v4.poison();
@@ -3765,6 +4040,8 @@ class Channel {
       this.v4.poison();
       return this.end("bad-ratchet", true);
     }
+    try { await pskConfirmEpoch(this.board.ownerID, pr.epoch, pr.nextCK); }
+    catch { return this.end("bad-ratchet"); }
     this.pendingRatchet = null;
     try { await this.v4.recv.mixEpoch(pr.epoch, pr.nextCK); }
     catch { zeroBytes(pr.nextCK); this.v4.poison(); return this.end("crypto-error"); }
@@ -3848,6 +4125,9 @@ class Channel {
   end(code, tell, rv, opts = null) {
     if (this.over) return;
     this.over = true; this.code = code; clearTimeout(this.timer);
+    if (this.m2) { this.m2.session?.wipe(); zeroBytes(this.m2.input); this.m2 = null; }
+    zeroBytes(this.mode2Pending?.ck); this.mode2Pending = null;
+    zeroBytes(this.nextBindCK); this.nextBindCK = this.psk = null;
     if (this.iceEmptyTimer) { clearTimeout(this.iceEmptyTimer); this.iceEmptyTimer = null; }
     this.ctrlOut = []; this.dataOut = []; this.sendPaused = false;
     for (const [sid, cb] of this.terms) {
@@ -3950,6 +4230,10 @@ function h(tag, props, ...kids) {
   return el;
 }
 const SAY = {
+  "mode2-route": "This Mode 2 invite needs one accepted route to the board. Ask the owner to check access.",
+  "mode2-invite": "This Mode 2 invite is damaged or expired. Ask the owner for a new one.",
+  "mode2-wasm": "The verified Mode 2 module could not be loaded.",
+  "sas-rejected": "Pairing cancelled. The session code was declined or expired.",
   network: "Can't reach the rendezvous. Check your connection and try again.",
   taken: "That key is already registered. Signing in instead…", "bad-id": "The rendezvous didn't take this key.",
   "rate-limited": "Too many tries. Wait a minute, then try again.", busy: "The rendezvous is busy. Try again in a second.",
@@ -4340,9 +4624,11 @@ class Board {
     if (!this.html) { this.box.replaceChildren(); this.el.classList.remove("alarm"); this.status.textContent = `Connecting to ${this.owner}'s machine…`; }
     renderBoards();
     this.pin = await dbGet("pins", pinKey(this.ownerID));
-    if (!this.pin) { this.gone("owner-key"); return "owner-key"; }
+    if (!this.pin && !this.mode2) { this.gone("owner-key"); return "owner-key"; }
     const ch = this.ch = new Channel(this);
-    ch.open({ allowHidden }).catch(e => {
+    const mode2 = this.mode2;
+    this.mode2 = null;
+    ch.open({ allowHidden, mode2 }).catch(e => {
       if (e && e.retryAfter) this._lastRetryAfter = e.retryAfter;
       ch.end((e && e.code) || "network", false, e && e.rv);
     });
@@ -4353,6 +4639,11 @@ class Board {
     const ch = this.ch;
     renderBoards();
     if (ch.state === "ready") {
+      if (this.requireKEM && !accepted[this.key]) {
+        await rememberBoard({ invite: { owner_id: this.ownerID, project_id: this.projectID },
+          seal: { owner_name: this.owner, project_name: this.project, via: "kem" } });
+        if (ch.over) return;
+      }
       channelPool.touch(this.key);
       this.lastSeen = new Date().toISOString();
       if (!this.pin.matched) { this.pin.matched = true; await dbPut("pins", pinKey(this.ownerID), this.pin); }
@@ -4396,6 +4687,7 @@ class Board {
     this.html = r.body; this.status.textContent = ""; this.box.replaceChildren(); this.frame(); renderBoards();
     artifactCacheSweep().catch(() => {});
     if (this.all) this.discoverProjects();
+    else if (this.requireKEM) this.syncProjectName();
   }
   async discoverProjects() {
     const ch = this.ch;
@@ -5758,6 +6050,8 @@ async function home() {
     const projName = (accEntry && typeof accEntry.project === "string" && accEntry.project) ? accEntry.project : pn;
     const inv = { owner_id: o, project_id: p, shared: true, twice: false, all: !!(accEntry && accEntry.all),
       seal: { owner_id: o, project_id: p, owner_name: on, project_name: projName, via: via || "code", vouch_from: vf || undefined } };
+    // Do not race the explicit KEM dial with an automatic legacy reconnect.
+    if (fragmentInvite?.type === "mode2-sauth" && fragmentInvite.projectID === p) continue;
     if (restored === 0 && !hiddenBoot) { openBoard(inv, false); restored++; }
     else {
       const b = new Board(inv);
