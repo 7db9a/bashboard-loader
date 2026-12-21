@@ -34,6 +34,20 @@
     const opened = await openInvite(secret, blob, guestID, ownerID, PROJECT);
     eq("the seal opens", [opened.v, opened.owner_id, opened.owner_key, opened.owner_name, opened.project_id, opened.project_name, opened.nonce, opened.via].join("|"),
       [3, ownerID, OWNER, "David", PROJECT, "Kitchen", b64(inviteNonce), "code"].join("|"));
+    for (const [a, code, fp] of [
+      ["", "774984615109", "3475 0f98 bd59 fcfc 946d a45a aabe 933b"],
+      ["ed25519", "774984615109", "3475 0f98 bd59 fcfc 946d a45a aabe 933b"],
+      ["slh-dsa-sha2-128f", "711487329161", "135f 2a4d 2ce5 39ed bfce ce23 4ab2 2113"],
+    ]) {
+      eq("algorithm-bound safety code " + a, await safetyCode(OWNER, "ed25519", GUEST, a), code);
+      eq("algorithm-bound fingerprint " + a, await ownerFingerprint(OWNER, a), fp);
+    }
+    for (const a of ["future", "constructor", null]) {
+      let rejected = 0;
+      try { await safetyCode(OWNER, "ed25519", GUEST, a); } catch { rejected++; }
+      try { await ownerFingerprint(OWNER, a); } catch { rejected++; }
+      eq("unknown owner algorithm rejected " + a, rejected, 2);
+    }
     eq("safety code, Ed25519", await safetyCode(OWNER, "ed25519", GUEST), "774984615109");
     eq("safety code, P-256", await safetyCode(OWNER, "p256", P256), "470403034332");
     eq("safety code, grouped", group(await safetyCode(OWNER, "ed25519", GUEST), 4), "7749 8461 5109");
@@ -1298,6 +1312,22 @@
       const badSig = katSig.slice(); badSig[badSig.length - 1] ^= 1;
       eq("3.2.0 SLH-DSA-128f verifyOwner rejects tampered sig", await verifyOwner(b64(katPk), b64(badSig), katMsg, "slh-dsa-sha2-128f"), false);
       eq("3.2.0 SLH-DSA-128f rejects wrong context", slhVerify("slh-dsa-sha2-128f", katPk, katSig, katMsg, "bashboard-release-v1"), false);
+
+      const wiped = () => slhScratch.every(a => a.every(n => n === 0));
+      const alg = "slh-dsa-sha2-128f";
+      const corrupt = katSk.slice();
+      corrupt[corrupt.length - 1] ^= 1;
+      let rejected = false;
+      try { validateStoredDevice({ alg, sk: corrupt, key: b64(corrupt.subarray(32)) }); } catch { rejected = true; }
+      eq("reject forged root even when duplicated in public key", rejected && wiped(), true);
+      slhSign(alg, katSk, "scratch");
+      eq("sign wipes scratch", wiped(), true);
+      for (const fn of [() => slhSign(alg, katSk, "error", "x".repeat(256)), () => slhKeygen(alg, fill(1, 1))]) {
+        slhScratch.forEach(a => a.fill(1));
+        let failed = false;
+        try { fn(); } catch { failed = true; }
+        eq("failed operation wipes scratch", failed && wiped(), true);
+      }
 
       // Default newDeviceKey uses stateless SLH-DSA-SHA2-128f; two signs produce distinct valid sigs.
       const devPQ = await newDeviceKey();

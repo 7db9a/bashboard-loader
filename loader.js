@@ -408,19 +408,35 @@ function _slhPureMsg(msg, ctx) {
   out[0] = 0x00; out[1] = ctxB.length; out.set(ctxB, 2); out.set(msgB, 2 + ctxB.length);
   return out;
 }
+// These workspaces are reused synchronously. SHA initialization vectors and
+// round constants are immutable and never contain key material.
+const slhScratch = [_SLH_W256, _SLH_S256, _SLH_B256, _SLH_W512H, _SLH_W512L,
+  _SLH_S512H, _SLH_S512L, _SLH_B512];
+function wipeSlhScratch() { for (const a of slhScratch) a.fill(0); }
+function slhRoot(sp, skSeed, pkSeed) {
+  const adrs = new Uint8Array(22), root = new Uint8Array(sp.n);
+  adrs[0] = sp.d - 1;
+  _slhSuite(sp, pkSeed).xmssNode(skSeed, 0, sp.hp, adrs, root, 0);
+  return root;
+}
 function slhKeygen(alg, seed = null) {
+  try { return _slhKeygen(alg, seed); } finally { wipeSlhScratch(); }
+}
+function _slhKeygen(alg, seed) {
   const sp = SLH_PARAMS[alg];
   if (!sp) throw new Error("unsupported slh-dsa alg");
   const n = sp.n, s = seed || crypto.getRandomValues(new Uint8Array(3 * n));
   if (s.length !== 3 * n) throw new Error("bad slh-dsa seed length");
   const skSeed = s.subarray(0, n), skPrf = s.subarray(n, 2 * n), pkSeed = s.subarray(2 * n, 3 * n);
-  const suite = _slhSuite(sp, pkSeed), adrs = new Uint8Array(22); adrs[0] = sp.d - 1;
-  const pkRoot = new Uint8Array(n); suite.xmssNode(skSeed, 0, sp.hp, adrs, pkRoot, 0);
+  const pkRoot = slhRoot(sp, skSeed, pkSeed);
   const pk = new Uint8Array(2 * n); pk.set(pkSeed, 0); pk.set(pkRoot, n);
   const sk = new Uint8Array(4 * n); sk.set(skSeed, 0); sk.set(skPrf, n); sk.set(pkSeed, 2 * n); sk.set(pkRoot, 3 * n);
   return { alg, pk, sk };
 }
 function slhSign(alg, sk, msg, ctx = SLH_ID_CTX, optRand = null) {
+  try { return _slhSign(alg, sk, msg, ctx, optRand); } finally { wipeSlhScratch(); }
+}
+function _slhSign(alg, sk, msg, ctx, optRand) {
   const sp = SLH_PARAMS[alg];
   if (!sp || !(sk instanceof Uint8Array) || sk.length !== sp.skLen) throw new Error("bad slh-dsa sk");
   const n = sp.n;
@@ -470,8 +486,8 @@ function slhVerify(alg, pk, sig, msg, ctx = SLH_ID_CTX) {
   let diff = 0; for (let i = 0; i < n; i++) diff |= root[i] ^ pkRoot[i];
   return diff === 0;
 }
-const isSLHDSAAlg = alg => Boolean(SLH_PARAMS[alg]);
-const normalizeOwnerAlg = alg => (typeof alg === "string" && alg.trim()) ? alg.trim() : "ed25519";
+const isSLHDSAAlg = alg => typeof alg === "string" && Object.hasOwn(SLH_PARAMS, alg);
+const normalizeOwnerAlg = alg => alg === undefined || alg === "" ? "ed25519" : alg;
 
 const sha256 = async x => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof x === "string" ? enc.encode(x) : x));
 const KEYGEN = { ed25519: { name: "Ed25519" }, p256: { name: "ECDSA", namedCurve: "P-256" } };
@@ -597,11 +613,23 @@ const bindMessage = (role, owner, guest, project, ownFP, peerFP, peerNonce) =>
 const spentMessage = (owner, guest, project, hash) => join("bashboard-spent-v3", owner, guest, project, hash);
 const deviceMessage = (ownerNonce, owner, oldGuest, alg, key, label, hash) =>
   join("bashboard-device-v3", ownerNonce, owner, oldGuest, alg, key, label, hash);
-async function safetyCode(ownerKey, alg, key) {
-  const d = await sha256(join("bashboard-safety-v3", ownerKey, alg, key));
+function checkedOwnerAlg(alg, key) {
+  const a = normalizeOwnerAlg(alg);
+  if ((a !== "ed25519" && !isSLHDSAAlg(a)) || unb64(key).length !== KEYLEN[a])
+    throw new Error("invalid owner algorithm or key");
+  return a;
+}
+async function safetyCode(ownerKey, alg, key, ownerAlg) {
+  const a = checkedOwnerAlg(ownerAlg, ownerKey);
+  const d = await sha256(a === "ed25519" ? join("bashboard-safety-v3", ownerKey, alg, key)
+    : join("bashboard-safety-v4", a, ownerKey, alg, key));
   return (BigInt("0x" + hex(d.slice(0, 8))) % 1000000000000n).toString().padStart(12, "0");
 }
-const ownerFingerprint = async key => group(hex((await sha256(unb64(key))).slice(0, 16)), 4);
+async function ownerFingerprint(key, ownerAlg) {
+  const a = checkedOwnerAlg(ownerAlg, key), raw = unb64(key);
+  const input = a === "ed25519" ? raw : concat(enc.encode(a + "\n"), raw);
+  return group(hex((await sha256(input)).slice(0, 16)), 4);
+}
 function sdpFingerprint(sdp) { // the sha-256 a=fingerprint line, as "sha-256 AB:CD:…"
   for (const line of String(sdp || "").split(/\r?\n/)) {
     const m = /^a=fingerprint:(\S+) (\S+)\s*$/.exec(line);
@@ -2258,8 +2286,15 @@ function validateStoredDevice(d) {
   if (isSLHDSAAlg(d.alg)) {
     const sp = SLH_PARAMS[d.alg];
     const sk = d.sk instanceof Uint8Array ? d.sk : (typeof d.sk === "string" ? unb64(d.sk) : null);
-    if (!sk || sk.length !== sp.skLen) throw new Error("corrupted SLH-DSA device key length");
-    if (b64(sk.subarray(2 * sp.n, 4 * sp.n)) !== d.key) throw new Error("corrupted SLH-DSA device public key mismatch");
+    try {
+      if (!sk || sk.length !== sp.skLen) throw new Error("corrupted SLH-DSA device key length");
+      const root = slhRoot(sp, sk.subarray(0, sp.n), sk.subarray(2 * sp.n, 3 * sp.n));
+      if (!ctEqual(root, sk.subarray(3 * sp.n)) || b64(sk.subarray(2 * sp.n)) !== d.key)
+        throw new Error("corrupted SLH-DSA device public key mismatch");
+    } finally {
+      if (sk !== d.sk) zeroBytes(sk);
+      wipeSlhScratch();
+    }
   }
   return d;
 }
@@ -2759,7 +2794,7 @@ async function handleGuestQR(f) {
   if (!p.code12) {
     // Shown while the owner still has the claim: they compare the same digits before
     // they tap Let in, for a copied link.
-    p.code12 = await safetyCode(f.ownerKey, device.alg, device.key);
+    p.code12 = await safetyCode(f.ownerKey, device.alg, device.key, ownerAlg);
   }
   await saveQrInvites();
   if (!p.reply) note(f.type === "reseed" ? "Refreshing post-quantum key…" : "A board invite is waiting. Asking to join…", false);
@@ -2807,7 +2842,7 @@ async function qrTakeReply(p, inv, seal) {
   const pins = (await dbAll("pins")).filter(x => x.ownerID);
   const other = pins.find(x => x.ownerName && x.ownerName.toLowerCase() === seal.owner_name.toLowerCase());
   p.reply = { invite: { owner_id: inv.owner_id, project_id: inv.project_id }, seal };
-  p.code12 = await safetyCode(seal.owner_key, device.alg, device.key);
+  p.code12 = await safetyCode(seal.owner_key, device.alg, device.key, sealAlg);
   const inPerson = p.mode === "qr" || p.mode === "reseed";
   p.warn = other ? (inPerson
     ? `This is a different “${seal.owner_name}” than the one you already have. Only open if you scanned their screen in person.`
@@ -3604,6 +3639,7 @@ class Channel {
       if (!this.fps || this.bound) return this.end("bad-frame", true);
       const pin = await dbGet("pins", pinKey(ownerID));
       this.board.seen = f.key;
+      this.board.seenAlg = f.alg;
       const bindAlg = normalizeOwnerAlg(f.alg);
       const pinAlg = normalizeOwnerAlg(pin && pin.ownerAlg);
       if (!pin || f.key !== pin.key || bindAlg !== pinAlg || await accountID(bindAlg, f.key) !== ownerID || !await verifyOwner(f.key, f.sig, bindMessage("owner", ownerID, device.id, projectID, this.fps[1], this.fps[0], this.nonce), bindAlg))
@@ -4326,7 +4362,7 @@ class Board {
     }
     if (ch.state === "pending") {
       this.frameDrop(); this.html = null;
-      const code = await safetyCode(this.pin.key, device.alg, device.key);
+      const code = await safetyCode(this.pin.key, device.alg, device.key, this.pin.ownerAlg);
       this.status.textContent = "";
       this.box.replaceChildren(
         h("h3", {}, `Compare this code with ${this.owner}`),
@@ -4881,7 +4917,7 @@ class Board {
       this.rv ? h("p", { className: "hint" }, "The rendezvous refused the connection: ", h("code", {}, code), ".") : null,
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
       h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
-    if (alarm && this.seen) { ownerFingerprint(this.pin.key).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
+    if (alarm && this.seen) { ownerFingerprint(this.pin.key, this.pin.ownerAlg).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen, this.seenAlg).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
     syncUnified();
   }
   async forget(removed = false) {
@@ -5216,7 +5252,7 @@ async function showInvites() {
     for (const x of v4VouchHits) if (x.active) { x.active = false; x.spent = spentVouches[0]; }
   }
   for (const x of v4VouchHits) {
-    if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
+    if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key, x.seal.owner_alg), 4);
     else await autoAccept(x);
   }
   const pendingV4Vouches = v4VouchHits.filter(x => x.requiresCompare);
@@ -5250,7 +5286,7 @@ async function showInvites() {
   }
   // Marking one invite twice marks the first board on that code too, in this same render.
   for (const x of out) if (x.spent && x.spent.twice) x.twice = x.requiresCompare = true;
-  for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key), 4);
+  for (const x of out) if (x.requiresCompare) x.code = group(await safetyCode(x.seal.owner_key, device.alg, device.key, x.seal.owner_alg), 4);
   const auto = out.filter(x => x.seal.via === "vouch" && !x.shared && !x.twice && !x.sameName);
   for (const x of auto) await autoAccept(x);
   invites = [...pendingV4Vouches, ...out.filter(x => !auto.includes(x))];
@@ -5474,7 +5510,7 @@ function syncShield() {
   if (fpEl) {
     if (unified && cur && cur.pin && cur.pin.key) {
       const seq = ++shieldFpSeq;
-      ownerFingerprint(cur.pin.key).then(fp => {
+      ownerFingerprint(cur.pin.key, cur.pin.ownerAlg).then(fp => {
         if (seq !== shieldFpSeq || current !== cur || !root.classList.contains("unified")) return;
         fpEl.textContent = `Pinned key: ${fp}`;
         fpEl.hidden = false;
@@ -5810,7 +5846,7 @@ async function about() {
     typed.oninput = () => forget.disabled = typed.value !== p.ownerName;
     const meta = pskMeta.get(p.ownerID) || null;
     const pqText = meta ? `${pqTierLabel(meta)} (epoch ${meta.epoch})` : "Legacy v3 — upgrade to post-quantum security (scan a fresh in-person QR)";
-    return h("li", {}, h("b", {}, p.ownerName), " ", h("span", { className: "fp" }, await ownerFingerprint(p.key)),
+    return h("li", {}, h("b", {}, p.ownerName), " ", h("span", { className: "fp" }, await ownerFingerprint(p.key, p.ownerAlg)),
       p.matched ? " (codes compared)" : " (codes not compared yet)", " · ", h("span", { className: "hint" }, pqText),
       h("div", { className: "forget" }, typed, forget));
   })) : [h("li", { className: "hint" }, "None yet.")]));
