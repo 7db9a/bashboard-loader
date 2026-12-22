@@ -11,7 +11,8 @@ Companion to Bashboard v0.1.0. [Bashboard](https://github.com/7db9a/bashboard) �
 [Loader source](https://github.com/7db9a/bashboard-loader) ·
 [Project site](https://bashboard.org) · [MIT License](LICENSE).
 
-Version 3.4.0. This is an unpublished candidate. The shell and Mode 1 use
+Version 3.4.0 pins the offline Ed25519 public key used to verify signed
+release manifests for updates. The shell and Mode 1 use
 plain JavaScript and browser APIs. Only an explicit Mode 2 bootstrap or KEM
 rekey loads the optional same-origin WebAssembly module.
 
@@ -232,11 +233,11 @@ browser is actually running), or with `sha256sum` on a copy you fetched yourself
 <!-- hashes -->
 | File | SHA-256 |
 | --- | --- |
-| `index.html` | `e30ba9f960a2f9ba8e7ded4bc89c21ad2c33346c3e40c46fb9008b45950ef103` |
-| `loader.js` | `dd195e68ef62d8fcca281d70b49e2e36466d6fa38aba64dc00f3725d77032fd7` |
+| `index.html` | `400dbbb27d200bea07881681e78f3654f396f55db47ed432d20857840fadb909` |
+| `loader.js` | `920ee8e1d07b1729e2aa6ab0019c610a58fda60a5db99c08b009dc0690775616` |
 | `loader.css` | `48491e356ef2d66a75250b38d1a6cd81064b616c909489ca9213b149669237e3` |
 | `frame.html` | `97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a` |
-| `sw.js` | `37ce3519f2519daf33f4c795bfdaa38a801db53f5582992c03c53b473486d7c8` |
+| `sw.js` | `6367b6d96974271c2490fc78f27f4118e3f244d5c40d49f1e3b8e90bd3435d21` |
 | `manifest.webmanifest` | `0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992` |
 | `icon.svg` | `ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9` |
 | `test/index.html` | `f7c94252ddd3295122a9726f07e6a8dfef58e7f7472e09adc2abe68c71ab949c` |

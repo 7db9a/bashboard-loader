@@ -7,7 +7,7 @@ const VERSION = "3.4.0";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_SLHDSA = true; // new browser device keys default to stateless NIST FIPS 205 SLH-DSA-SHA2-128f
 const PREFER_ED25519 = true; // legacy fallback preference when PREFER_SLHDSA is false
-const RELEASE_ED25519_PUBKEYS = []; // pinned offline Ed25519 release signing pubkeys (base64 raw 32B)
+const RELEASE_ED25519_PUBKEYS = ["KY9htkmX+a2Aq1586sUKk8UrgZD1mLcQeSudAtr9Ejw="]; // pinned offline Ed25519 release signing pubkeys (base64 raw 32B)
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "sw.js", "manifest.webmanifest", "icon.svg"];
 const MAX_FRAME = 16384, MAX_SIGNED_FRAME = 65536, MAX_BODY = 8 << 20, IN_FLIGHT = 8, MAX_DOWNLOAD = 5 * 1024 * 1024;
 const HIGH_WATER = 1024 * 1024, LOW_WATER = 256 * 1024;

@@ -6,7 +6,7 @@
 const VERSION = "3.4.0";
 const CACHE_NAME = "bashboard-loader-" + VERSION;
 const FILES = ["index.html", "loader.js", "loader.css", "frame.html", "manifest.webmanifest", "icon.svg"];
-const FILE_HASHES = {"frame.html": "97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a", "icon.svg": "ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9", "index.html": "e30ba9f960a2f9ba8e7ded4bc89c21ad2c33346c3e40c46fb9008b45950ef103", "loader.css": "48491e356ef2d66a75250b38d1a6cd81064b616c909489ca9213b149669237e3", "loader.js": "dd195e68ef62d8fcca281d70b49e2e36466d6fa38aba64dc00f3725d77032fd7", "manifest.webmanifest": "0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992"};
+const FILE_HASHES = {"frame.html": "97ccb0122cad843a288bc463c7d9f575fa32cabf6920d68a223da1798f6e684a", "icon.svg": "ae01b16b79ec050b5f69f2f5ada469048007149a9f80050e6f34289d16d953b9", "index.html": "400dbbb27d200bea07881681e78f3654f396f55db47ed432d20857840fadb909", "loader.css": "48491e356ef2d66a75250b38d1a6cd81064b616c909489ca9213b149669237e3", "loader.js": "920ee8e1d07b1729e2aa6ab0019c610a58fda60a5db99c08b009dc0690775616", "manifest.webmanifest": "0297eb03091548bd11c4f4b7775a8c8a114118dc490c3dfc7f27b464f7ae3992"};
 const MAX_ARTIFACT = 5 * 1024 * 1024, ART_TTL = 5 * 60 * 1000, MAX_ARTIFACTS = 8;
 const artifacts = new Map();
 const base = new URL("./", self.location).href;
