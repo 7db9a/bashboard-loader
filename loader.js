@@ -3,7 +3,7 @@
 // are encrypted with AES-256-GCM + decoupled Layer A/B ratcheting (zero external deps).
 // There are no usernames and no passwords. README.md says what it trusts and how to audit it.
 "use strict";
-const VERSION = "3.4.0";
+const VERSION = "3.4.1";
 const DASH = "https://dash.bashboard.org"; // the rendezvous; a test serves a copy with this rewritten
 const PREFER_SLHDSA = true; // new browser device keys default to stateless NIST FIPS 205 SLH-DSA-SHA2-128f
 const PREFER_ED25519 = true; // legacy fallback preference when PREFER_SLHDSA is false
@@ -5205,10 +5205,12 @@ class Board {
       syncUnified();
       return;
     }
-    this.box.replaceChildren(h("p", { className: alarm ? "loud" : "error" }, say(code, this.owner)),
+    this.box.replaceChildren(...[
+      h("p", { className: alarm ? "loud" : "error" }, say(code, this.owner)),
       this.rv ? h("p", { className: "hint" }, "The rendezvous refused the connection: ", h("code", {}, code), ".") : null,
       alarm && this.seen ? h("p", { className: "hint" }, "This device pinned ", h("span", { className: "fp", id: "pinned-fp" }), "; the machine answering says ", h("span", { className: "fp", id: "seen-fp" }), ".") : null,
-      h("button", { onclick: () => this.reconnect(true) }, "Reconnect"));
+      h("button", { onclick: () => this.reconnect(true) }, "Reconnect"),
+    ].filter(Boolean));
     if (alarm && this.seen) { ownerFingerprint(this.pin.key, this.pin.ownerAlg).then(f => { const e = this.box.querySelector("#pinned-fp"); if (e) e.textContent = f; }); ownerFingerprint(this.seen, this.seenAlg).then(f => { const e = this.box.querySelector("#seen-fp"); if (e) e.textContent = f; }).catch(() => {}); }
     syncUnified();
   }
@@ -6348,8 +6350,10 @@ function allowedAll(method, path) {
     || is("api", "p", "*", "trajectory") || is("api", "p", "*", "trajectory", "episodes", "*")
     || is("api", "plane") || is("api", "plane", "drafts")
     || is("api", "plane", "servers", "*", "all", "state") || is("api", "plane", "servers", "*", "all", "chat")
+    || is("api", "plane", "servers", "*", "all", "chat", "files", "*", "b64")
     || is("api", "plane", "servers", "*", "trajectory") || is("api", "plane", "servers", "*", "trajectory", "episodes", "*", "*")
-    || is("api", "plane", "boards", "*", "state") || is("api", "plane", "boards", "*", "chat", "*");
+    || is("api", "plane", "boards", "*", "state") || is("api", "plane", "boards", "*", "chat", "*")
+    || is("api", "plane", "boards", "*", "chat", "*", "files", "*", "b64");
   if (method === "POST") return is("api", "all", "chat") || is("api", "all", "manager")
     || is("api", "all", "owner", "challenge") || is("api", "all", "owner", "stepup")
     || is("api", "all", "owner", "lock") || is("api", "all", "owner", "tempo")

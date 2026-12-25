@@ -221,6 +221,39 @@
         && !allowedAll("POST", "/api/plane/boards/demo/lander") && !allowedAll("POST", "/api/plane/code"), true);
       eq("allowed (per-board) refuses all 7 remote plane owner action POST routes", planeRemoteActions.every(p => !allowed("demo", "POST", p)), true);
 
+      // 3.4.1: Remote Plane attachment b64 GET routes in allowedAll() only.
+      const planeB64Routes = [
+        "/api/plane/servers/lab/all/chat/files/att123/b64",
+        "/api/plane/boards/demo/chat/_project/files/att123/b64",
+        "/api/plane/boards/demo/chat/card-1/files/att123/b64",
+      ];
+      eq("3.4.1 allowedAll allows remote plane attachment b64 GET routes",
+        planeB64Routes.every(p => allowedAll("GET", p)), true);
+      eq("3.4.1 allowedAll refuses POST/DELETE on remote plane attachment b64 routes",
+        planeB64Routes.every(p => !allowedAll("POST", p) && !allowedAll("DELETE", p)), true);
+      const planeB64Bad = [
+        "/api/plane/servers/lab/all/chat/files/../b64",
+        "/api/plane/servers/../all/chat/files/att123/b64",
+        "/api/plane/boards/demo/chat/../files/att123/b64",
+        "/api/plane/servers/lab.bad/all/chat/files/att123/b64",
+        "/api/plane/boards/demo/chat/card.1/files/att123/b64",
+        `/api/plane/boards/demo/chat/_project/files/${"a".repeat(65)}/b64`,
+        "/api/plane/servers/lab/all/chat/files/att%20123/b64",
+        "/api/plane/servers/lab/all/chat/files/att123/b64?x=1",
+        "/api/plane/boards/demo/chat/_project/files/att123/b64?x=1",
+        "/api/plane/boards/demo/chat/_project/files/att123/b64#frag",
+        "/api/plane/servers//lab/all/chat/files/att123/b64",
+        "/api/plane/boards/demo/chat//files/att123/b64",
+        "/api/plane/servers/lab/all/chat/files/att123",
+        "/api/plane/servers/lab/all/chat/files/att123/download",
+        "/api/plane/boards/demo/chat/_project/files/att123/raw",
+        "/api/plane/boards/demo/chat/_project/files/att123/b64/extra",
+      ];
+      eq("3.4.1 allowedAll refuses traversal/bad-segment/query/double-slash/wrong-suffix remote plane b64 variants",
+        planeB64Bad.every(p => !allowedAll("GET", p)), true);
+      eq("3.4.1 single-board allowed() refuses remote plane attachment b64 routes",
+        planeB64Routes.every(p => !allowed("demo", "GET", p) && !allowed("demo", "POST", p) && !allowed("demo", "DELETE", p)), true);
+
       // F2: All-boards Trajectory GET routes allowed in allowedAll(), refused for mutations and single-board allowed().
       const trajectoryGetRoutes = [
         "/api/all/trajectory",
@@ -1081,11 +1114,18 @@
           "/api/p/demo/state",
           "/api/p/demo/chat/card-one",
           `/api/all/chat/files/${attA}/b64?x=1`,
+          `/api/plane/servers/lab/all/chat/files/${attA}/b64`,
+          `/api/plane/boards/demo/chat/_project/files/${attA}/b64`,
+          `/api/plane/boards/demo/chat/card-1/files/${attA}/b64`,
         ];
         eq("3.2.0 parseArtifactCachePath accepts project & _all 24-hex /b64 only",
           Boolean(pProj && pProj.projectID === "demo" && pProj.thread === "card-one" && pProj.attID === attA
             && pAll && pAll.projectID === "_all" && pAll.thread === "_all" && pAll.attID === attA
             && badPaths.every(p => parseArtifactCachePath(p) === null)), true);
+        eq("3.4.1 parseArtifactCachePath returns null for remote plane b64 routes",
+          parseArtifactCachePath(`/api/plane/servers/lab/all/chat/files/${attA}/b64`) === null
+            && parseArtifactCachePath(`/api/plane/boards/demo/chat/_project/files/${attA}/b64`) === null
+            && parseArtifactCachePath(`/api/plane/boards/demo/chat/card-1/files/${attA}/b64`) === null, true);
 
         const c1 = parseChatClearPath("POST", "/api/p/demo/chat/card-one/clear");
         const c2 = parseChatClearPath("DELETE", "/api/p/demo/chat/card-one");
@@ -1384,6 +1424,63 @@
       const pqOpened = await openInviteV4(sec32, pqBlob, guestID, pqOwnerID, PROJECT);
       eq("3.2.0 v4 InviteSeal preserves owner_alg=slh-dsa-sha2-256s",
         pqOpened !== null && pqOpened.owner_alg === "slh-dsa-sha2-256s" && pqOpened.owner_key === pqOwnerPK, true);
+    }
+
+    // 3.4.1: Board.say() real DOM rendering — never stringify conditional nulls as "nullnull".
+    {
+      const pinKeyB64 = b64(fill(32, 0x11));
+      const seenKeyB64 = b64(fill(32, 0x22));
+      const wantPinFp = await ownerFingerprint(pinKeyB64, "ed25519");
+      const wantSeenFp = await ownerFingerprint(seenKeyB64, "ed25519");
+      const runSay = opts => {
+        const el = document.createElement("div");
+        const status = document.createElement("div");
+        const box = document.createElement("div");
+        const fakeBoard = Object.assign({
+          owner: "Alice",
+          code: "owner-offline",
+          rv: false,
+          seen: null,
+          seenAlg: "ed25519",
+          pin: { key: pinKeyB64, ownerAlg: "ed25519" },
+          html: "<p>stale</p>",
+          _reloadBudgetSpent: false,
+          el, status, box,
+          frameDrop() {},
+          reconnect() {},
+        }, opts);
+        Board.prototype.say.call(fakeBoard);
+        const childNodes = Array.from(box.childNodes);
+        const tags = Array.from(box.children).map(n => n.tagName).join(",");
+        const hasTextNodes = childNodes.some(n => n.nodeType !== Node.ELEMENT_NODE);
+        const hasNullText = box.textContent.includes("null");
+        return { el, box, tags, hasTextNodes, hasNullText };
+      };
+
+      const c1 = runSay({ code: "owner-offline", rv: false, seen: null });
+      eq("3.4.1 Board.say() non-alarm without rv/seen renders [P,BUTTON] with zero null text nodes",
+        c1.tags === "P,BUTTON" && !c1.hasTextNodes && !c1.hasNullText && !c1.el.classList.contains("alarm"), true);
+
+      const c2 = runSay({ code: "rate-limited", rv: true, seen: null });
+      eq("3.4.1 Board.say() with rv=true renders rendezvous hint [P,P,BUTTON] with zero null text",
+        c2.tags === "P,P,BUTTON" && !c2.hasTextNodes && !c2.hasNullText
+          && c2.box.children[1].textContent.includes("rendezvous refused")
+          && c2.box.querySelector("code")?.textContent === "rate-limited", true);
+
+      const c3 = runSay({ code: "owner-key", rv: false, seen: seenKeyB64 });
+      await new Promise(r => setTimeout(r, 20));
+      eq("3.4.1 Board.say() alarm+seen without rv renders fingerprint hint [P,P,BUTTON] with zero null text",
+        c3.tags === "P,P,BUTTON" && !c3.hasTextNodes && !c3.hasNullText && c3.el.classList.contains("alarm")
+          && c3.box.querySelector("#pinned-fp")?.textContent === wantPinFp
+          && c3.box.querySelector("#seen-fp")?.textContent === wantSeenFp, true);
+
+      const c4 = runSay({ code: "key-changed", rv: true, seen: seenKeyB64 });
+      await new Promise(r => setTimeout(r, 20));
+      eq("3.4.1 Board.say() alarm+seen+rv renders both hints [P,P,P,BUTTON] with zero null text",
+        c4.tags === "P,P,P,BUTTON" && !c4.hasTextNodes && !c4.hasNullText && c4.el.classList.contains("alarm")
+          && c4.box.querySelector("code")?.textContent === "key-changed"
+          && c4.box.querySelector("#pinned-fp")?.textContent === wantPinFp
+          && c4.box.querySelector("#seen-fp")?.textContent === wantSeenFp, true);
     }
 
     // A P-256 signature for the Go side to verify (ECDSA is randomized: verification, not bytes).
