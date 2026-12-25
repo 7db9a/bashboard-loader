@@ -1,0 +1,1 @@
+{"alg":"ed25519","domain":"bashboard-loader-release-v1","key_id":"7db0ce6134c598b5","manifest_sha256":"c510cfdcc3a330fb9d890deea572d075ef47234aebd6a8b9c117d59482ba4540","pubkey":"KY9htkmX+a2Aq1586sUKk8UrgZD1mLcQeSudAtr9Ejw=","schema":1,"sig":"ByL2ZHwAWpwOTIRAwr5kfHODK0zvTs11qPhKXIf7IYE4Hr/LAUdJSAuwTndyGfQ45x8TuW8c6401+ovX3I0dBg=="}
